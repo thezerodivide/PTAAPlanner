@@ -1,8 +1,10 @@
 -- Project Triune AA prerequisite data
--- Generated directly from release-peq.sql: aa_ability, aa_ranks, aa_rank_prereqs
+-- Generated directly from release-peq.sql: aa_ability, aa_ranks, aa_rank_prereqs, db_str
 -- Do not hand-edit; regenerate from the authoritative Project Triune database dump.
+-- Schema 2 explicitly covers prerequisite-free gaps around positive aa_rank_prereqs rows.
 return {
-  schemaVersion = 1,
+  schemaVersion = 2,
+  prerequisiteRangeCoverage = "explicit",
   -- PEQ aa_ranks.desc_sid -> db_str(type=4), keyed by AA ability ID.
   descriptionStrings = {
     [2] = "This ability raises your base Strength by 2 points for each ability level.",
@@ -101,7 +103,6 @@ return {
     [275] = "This ability allows for specialization and improved use of your voice adding a 20 modifier to singing effects per rank.",
     [278] = "This ability will give you one additional point of mana and hit point regeneration.",
     [279] = "This ability will give you additional improvements in your Natural Durability, Avoidance Boost, and Mitigation Boost.",
-    [280] = "This ability will reduce the reuse time on your sense and disarm trap skills.",
     [283] = "This ability will reduce the damage that you take from falling.",
     [286] = "This ability will reduce the amount of time that it takes you to memorize a song.",
     [287] = "This ability will allow you to do minimal backstab damage on your backstab attempt, even if you are not positioned behind the monster.",
@@ -225,13 +226,11 @@ return {
     [872] = "While activated, this ability consumes your mana to imbue your arrows with flames that set your opponent alight for a short period. You can deactivate this ability at any time. /alt activate 289",
     [875] = "While active, this ability channels the ranger's mana to imbue arrows with an icy impact that freezes the target for a short period. Additional ranks increase the damage inflicted with each attack. /alt activate 290",
     [878] = "Through experience, skilled rogues can take advantage of openings in their opponents' defenses to land deadly strikes even from the front. ",
-    [881] = "Each rank of this ability decreases the chance that you will set off a trap when opening a chest or other similar container.",
     [888] = "Each rank in this ability increases the chance that your weapon poisons will activate boosting its proc rate by 10. This ability also affects most other spell-typed proc effects, which includes many non-weapon or item based procs such as the Shadowknight's lifetap proc buffs or the ranger's Call of proc buffs.",
     [895] = "This ability intensifies the overall effect of damage shields that are cast on you. Additional ranks increase the effectiveness of this ability. ",
     [907] = "Each rank of this ability increases your maximum hit points by 100.",
     [912] = "This ability allows warriors to temporarily boost hit points to get through tough situations.  The exertion takes its toll, though.  These hit points dissipate over the course of a minute and leave the warrior weaker than when Warlord's Tenacity started.  Additional ranks increase the amount of hit points that are gained temporarily. /alt activate 300",
     [915] = "Each rank in this ability increases the damage you do when you kick or slam.",
-    [918] = "Each rank in this ability increases the range of your shielding ability.",
     [921] = "This ability provides you with a familiar that strengthens the effects of your fire-based spells.  Additional ranks allows the familiar to strengthen higher level spells. /alt activate 303",
     [922] = "This ability provides you with a familiar that strengthens the effects of your ice-based spells. Additional ranks allows the familiar to strengthen higher level spells. /alt activate 304",
     [923] = "This ability provides you with a familiar that strengthens the effects of your magic-based spells. Additional ranks allows the familiar to strengthen higher level spells. /alt activate 305",
@@ -653,7 +652,6 @@ return {
     [7106] = "This ability grants you a chance to kick your opponent upon a successful riposte of a melee attack. Additional ranks increase the chance of a riposte with a kick.",
     [7407] = "This ability grants you immunity from fear effects. You thrive upon injury to set yourself into furious rage. What could possibly scare you?",
     [7664] = "This ability decreases the amount of time required between uses of Wrath of the Wild by ten seconds per rank.",
-    [7669] = "This ability will cause everyone in your group to become smaller for a time. /alt activate 7025",
     [7689] = "This abilty blasts your target with the light of Rodcet Nife, instantly healing their wounds.",
     [7690] = "This ability provides you with the ability to have 1 additional Aura active at a time, per rank.",
     [7695] = "This ability will reduce the casting time of your Blood of Avoling spell by 5% per rank.",
@@ -1385,7 +1383,6 @@ return {
     [54010] = "Has a chance to forcibly move your target away from you and cause them to forget that you exist.",
   },
   descriptionSIDsByID = {
-    [0] = {  },
     [1] = { 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 },
     [2] = { 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7 },
     [3] = { 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12 },
@@ -1483,7 +1480,6 @@ return {
     [118] = { 275, 275, 275, 275 },
     [119] = { 278 },
     [120] = { 279, 279 },
-    [121] = { 280, 280, 280 },
     [122] = { 283, 283, 283 },
     [123] = { 286 },
     [124] = { 287 },
@@ -1507,7 +1503,6 @@ return {
     [142] = { 418, 418, 418, 418, 418, 418, 418, 418, 418, 418, 418, 418, 418, 418, 418, 418, 418, 418, 418, 418 },
     [143] = { 423, 423, 423 },
     [144] = { 426, 426, 426, 426, 426 },
-    [146] = { 8001 },
     [147] = { 14231 },
     [148] = { 14232 },
     [149] = { 14233 },
@@ -1645,7 +1640,6 @@ return {
     [289] = { 872, 872, 872, 872, 872, 872, 872, 872, 872 },
     [290] = { 875, 875, 875, 875, 875, 875, 875, 875, 875 },
     [291] = { 14282 },
-    [292] = { 881, 881, 881, 881, 881 },
     [293] = { 14283 },
     [294] = { 888, 888, 888, 888, 888, 888 },
     [295] = { 14286 },
@@ -1654,7 +1648,6 @@ return {
     [299] = { 907, 907, 907, 907, 907, 907, 907, 907, 907, 907 },
     [300] = { 912, 912, 912, 912, 912, 912, 912, 912, 912, 912, 912, 912, 912 },
     [301] = { 915, 915, 915 },
-    [302] = { 918, 918, 918 },
     [303] = { 921, 921, 921, 921, 921 },
     [304] = { 922, 922, 922, 922, 922 },
     [305] = { 923, 923, 923, 923, 923 },
@@ -2219,7 +2212,6 @@ return {
     [884] = { 17209 },
     [885] = { 17212 },
     [886] = { 17218 },
-    [888] = { 17555 },
     [889] = { 17229 },
     [890] = { 17235 },
     [891] = { 6791, 6791, 6791, 6791, 6791, 6791, 6791, 6791, 6791, 6791 },
@@ -2304,7 +2296,6 @@ return {
     [974] = { 17409 },
     [975] = { 17414 },
     [976] = { 17418 },
-    [977] = { 17558 },
     [978] = { 17428 },
     [979] = { 17436 },
     [980] = { 6970 },
@@ -2352,33 +2343,8 @@ return {
     [1023] = { 14010 },
     [1024] = { 14085 },
     [1025] = { 14011 },
-    [1026] = { 17561 },
-    [1027] = { 17564 },
-    [1028] = { 17567 },
-    [1029] = { 17570 },
-    [1030] = { 17573 },
-    [1031] = { 17576 },
-    [1032] = { 17579 },
-    [1033] = { 17582 },
-    [1034] = { 17585 },
-    [1035] = { 17588 },
-    [1036] = { 17591 },
-    [1037] = { 17594 },
-    [1038] = { 17597 },
-    [1039] = { 17600 },
     [1040] = { 7900, 7900, 7900, 7900, 7900, 7900 },
     [1041] = { 7903, 7903, 7903 },
-    [1042] = { 17603 },
-    [1043] = { 17606 },
-    [1044] = { 17609 },
-    [1045] = { 17612 },
-    [1046] = { 17615 },
-    [1047] = { 17618 },
-    [1048] = { 17621 },
-    [1049] = { 17624 },
-    [1050] = { 17627 },
-    [1051] = { 17630 },
-    [1052] = { 17633 },
     [1053] = { 10481 },
     [1054] = { 17639 },
     [1060] = { 7940, 7940, 7940, 7940, 7940, 7940, 7940, 7940, 7940, 7940 },
@@ -2788,7 +2754,6 @@ return {
     [7017] = { 7017 },
     [7018] = { 7018 },
     [7019] = { 7019 },
-    [7025] = { 7669 },
     [7033] = { 7033, 7033, 7033, 7033 },
     [7036] = { 7036, 7036, 7036, 10579, 10579 },
     [7050] = { 1017, 1017 },
@@ -2955,7 +2920,7 @@ return {
   },
   source = {
     database = "release-peq.sql",
-    generator = "generate_triune_prereqs.py",
+    generator = "generate_prereq_data.py",
   },
   tabs = {
     archetype = {
@@ -2996,6 +2961,29 @@ return {
             id = 10392,
             maxRank = 2,
             name = "Ageless Enmity",
+          },
+        },
+        ["arcane destructive fury"] = {
+          {
+            classes = 2048,
+            databaseName = "Destructive Fury (Wizard)",
+            firstRankId = 1210,
+            id = 397,
+            maxRank = 16,
+            name = "Arcane Destructive Fury",
+            prerequisiteRules = {
+              {
+                maxRank = 16,
+                minRank = 1,
+                requires = {
+                  {
+                    id = 114,
+                    name = "Spell Casting Fury Mastery",
+                    points = 6,
+                  },
+                },
+              },
+            },
           },
         },
         ["arcane tongues"] = {
@@ -3182,6 +3170,11 @@ return {
             name = "Destructive Fury",
             prerequisiteRules = {
               {
+                maxRank = 6,
+                minRank = 1,
+                requires = {},
+              },
+              {
                 maxRank = 19,
                 minRank = 7,
                 requires = {
@@ -3209,28 +3202,6 @@ return {
                     id = 358,
                     name = "AA 358",
                     points = 3,
-                  },
-                },
-              },
-            },
-          },
-        },
-        ["destructive fury (wizard)"] = {
-          {
-            classes = 2048,
-            firstRankId = 1210,
-            id = 397,
-            maxRank = 16,
-            name = "Destructive Fury (Wizard)",
-            prerequisiteRules = {
-              {
-                maxRank = 16,
-                minRank = 1,
-                requires = {
-                  {
-                    id = 114,
-                    name = "Spell Casting Fury Mastery",
-                    points = 6,
                   },
                 },
               },
@@ -4099,6 +4070,14 @@ return {
             maxRank = 13,
             name = "Spell Casting Subtlety",
           },
+          {
+            classes = 65535,
+            databaseName = "Subtlety",
+            firstRankId = 10370,
+            id = 8300,
+            maxRank = 4,
+            name = "Spell Casting Subtlety",
+          },
         },
         ["staff block"] = {
           {
@@ -4107,15 +4086,6 @@ return {
             id = 342,
             maxRank = 1,
             name = "Staff Block",
-          },
-        },
-        subtlety = {
-          {
-            classes = 65535,
-            firstRankId = 10370,
-            id = 8300,
-            maxRank = 4,
-            name = "Subtlety",
           },
         },
         ["summon companion"] = {
@@ -4355,7 +4325,7 @@ return {
         ["385"] = "twinheal",
         ["388"] = "shielding resistance",
         ["389"] = "healing boon",
-        ["397"] = "destructive fury (wizard)",
+        ["397"] = "arcane destructive fury",
         ["398"] = "destructive fury",
         ["4200"] = "hastened forceful rejuvenation",
         ["435"] = "shield block",
@@ -4374,7 +4344,7 @@ return {
         ["762"] = "shield block",
         ["7809"] = "hybrid research",
         ["7819"] = "written prayer",
-        ["8300"] = "subtlety",
+        ["8300"] = "spell casting subtlety",
         ["879"] = "unknown aa 17258",
         ["883"] = "unknown aa 16536",
         ["885"] = "unknown aa 17212",
@@ -4685,6 +4655,11 @@ return {
             maxRank = 5,
             name = "Arcane Whisper",
             prerequisiteRules = {
+              {
+                maxRank = 4,
+                minRank = 1,
+                requires = {},
+              },
               {
                 maxRank = 5,
                 minRank = 5,
@@ -5715,6 +5690,16 @@ return {
             },
           },
         },
+        ["cleaving frenzy"] = {
+          {
+            classes = 32768,
+            databaseName = "Decapitation",
+            firstRankId = 14200,
+            id = 133,
+            maxRank = 1,
+            name = "Cleaving Frenzy",
+          },
+        },
         ["clenched jaw"] = {
           {
             classes = 8,
@@ -6397,15 +6382,6 @@ return {
             name = "Deathly Pact",
           },
         },
-        decapitation = {
-          {
-            classes = 32768,
-            firstRankId = 14200,
-            id = 133,
-            maxRank = 1,
-            name = "Decapitation",
-          },
-        },
         ["deep sleep"] = {
           {
             classes = 8192,
@@ -6528,13 +6504,6 @@ return {
             maxRank = 1,
             name = "Dire Charm",
           },
-          {
-            classes = 1024,
-            firstRankId = 961,
-            id = 318,
-            maxRank = 1,
-            name = "Dire Charm",
-          },
         },
         ["dire charm (animal)"] = {
           {
@@ -6543,6 +6512,16 @@ return {
             id = 317,
             maxRank = 1,
             name = "Dire Charm (Animal)",
+          },
+        },
+        ["dire charm (undead)"] = {
+          {
+            classes = 1024,
+            databaseName = "Dire Charm",
+            firstRankId = 961,
+            id = 318,
+            maxRank = 1,
+            name = "Dire Charm (Undead)",
           },
         },
         ["dirge of the sleepwalker"] = {
@@ -8955,6 +8934,11 @@ return {
             name = "Fundament of Combat",
             prerequisiteRules = {
               {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
+              {
                 maxRank = 6,
                 minRank = 4,
                 requires = {
@@ -8985,6 +8969,11 @@ return {
             maxRank = 9,
             name = "Fundament of Combat",
             prerequisiteRules = {
+              {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
               {
                 maxRank = 6,
                 minRank = 4,
@@ -9017,6 +9006,11 @@ return {
             name = "Fundament of Combat",
             prerequisiteRules = {
               {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
+              {
                 maxRank = 6,
                 minRank = 4,
                 requires = {
@@ -9047,6 +9041,11 @@ return {
             maxRank = 9,
             name = "Fundament of Combat",
             prerequisiteRules = {
+              {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
               {
                 maxRank = 6,
                 minRank = 4,
@@ -9081,6 +9080,11 @@ return {
             name = "Fundament of Intellect",
             prerequisiteRules = {
               {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
+              {
                 maxRank = 6,
                 minRank = 4,
                 requires = {
@@ -9111,6 +9115,11 @@ return {
             maxRank = 9,
             name = "Fundament of Intellect",
             prerequisiteRules = {
+              {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
               {
                 maxRank = 6,
                 minRank = 4,
@@ -9143,6 +9152,11 @@ return {
             name = "Fundament of Intellect",
             prerequisiteRules = {
               {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
+              {
                 maxRank = 6,
                 minRank = 4,
                 requires = {
@@ -9173,6 +9187,11 @@ return {
             maxRank = 9,
             name = "Fundament of Intellect",
             prerequisiteRules = {
+              {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
               {
                 maxRank = 6,
                 minRank = 4,
@@ -9207,6 +9226,11 @@ return {
             name = "Fundament of Power",
             prerequisiteRules = {
               {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
+              {
                 maxRank = 6,
                 minRank = 4,
                 requires = {
@@ -9237,6 +9261,11 @@ return {
             maxRank = 9,
             name = "Fundament of Power",
             prerequisiteRules = {
+              {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
               {
                 maxRank = 6,
                 minRank = 4,
@@ -9269,6 +9298,11 @@ return {
             name = "Fundament of Power",
             prerequisiteRules = {
               {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
+              {
                 maxRank = 6,
                 minRank = 4,
                 requires = {
@@ -9300,6 +9334,11 @@ return {
             name = "Fundament of Power",
             prerequisiteRules = {
               {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
+              {
                 maxRank = 6,
                 minRank = 4,
                 requires = {
@@ -9330,6 +9369,11 @@ return {
             maxRank = 9,
             name = "Fundament of Power",
             prerequisiteRules = {
+              {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
               {
                 maxRank = 6,
                 minRank = 4,
@@ -9364,6 +9408,11 @@ return {
             name = "Fundament of Wisdom",
             prerequisiteRules = {
               {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
+              {
                 maxRank = 6,
                 minRank = 4,
                 requires = {
@@ -9395,6 +9444,11 @@ return {
             name = "Fundament of Wisdom",
             prerequisiteRules = {
               {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
+              {
                 maxRank = 6,
                 minRank = 4,
                 requires = {
@@ -9425,6 +9479,11 @@ return {
             maxRank = 9,
             name = "Fundament of Wisdom",
             prerequisiteRules = {
+              {
+                maxRank = 3,
+                minRank = 1,
+                requires = {},
+              },
               {
                 maxRank = 6,
                 minRank = 4,
@@ -9480,6 +9539,11 @@ return {
             maxRank = 3,
             name = "Fundament: First Spire of Arcanum",
             prerequisiteRules = {
+              {
+                maxRank = 1,
+                minRank = 1,
+                requires = {},
+              },
               {
                 maxRank = 3,
                 minRank = 2,
@@ -17525,6 +17589,11 @@ return {
             name = "Purify Soul",
             prerequisiteRules = {
               {
+                maxRank = 1,
+                minRank = 1,
+                requires = {},
+              },
+              {
                 maxRank = 2,
                 minRank = 2,
                 requires = {
@@ -18834,13 +18903,14 @@ return {
             },
           },
         },
-        ["shamanic tongues"] = {
+        ["shamanic tongue"] = {
           {
             classes = 512,
+            databaseName = "Shamanic Tongues",
             firstRankId = 18999,
             id = 17793,
             maxRank = 1,
-            name = "Shamanic Tongues",
+            name = "Shamanic Tongue",
           },
         },
         ["shared camouflage"] = {
@@ -19785,20 +19855,24 @@ return {
             name = "Teleport",
           },
         },
-        ["teleport bind"] = {
-          {
-            classes = 2048,
-            firstRankId = 1343,
-            id = 456,
-            maxRank = 1,
-            name = "Teleport Bind",
-          },
+        ["teleport bind (druid)"] = {
           {
             classes = 32,
+            databaseName = "Teleport Bind",
             firstRankId = 1419,
             id = 7009,
             maxRank = 1,
-            name = "Teleport Bind",
+            name = "Teleport Bind (Druid)",
+          },
+        },
+        ["teleport bind (wizard)"] = {
+          {
+            classes = 2048,
+            databaseName = "Teleport Bind",
+            firstRankId = 1343,
+            id = 456,
+            maxRank = 1,
+            name = "Teleport Bind (Wizard)",
           },
         },
         ["the show must go on"] = {
@@ -20028,6 +20102,11 @@ return {
             maxRank = 19,
             name = "Trick Shot",
             prerequisiteRules = {
+              {
+                maxRank = 1,
+                minRank = 1,
+                requires = {},
+              },
               {
                 maxRank = 19,
                 minRank = 2,
@@ -23331,7 +23410,7 @@ return {
         ["1314"] = "fundament of combat",
         ["1315"] = "fundament of combat",
         ["132"] = "enhanced area taunt",
-        ["133"] = "decapitation",
+        ["133"] = "cleaving frenzy",
         ["134"] = "hastened berserking disciplines",
         ["135"] = "quiet miracle",
         ["1350"] = "fundament: first spire of arcanum",
@@ -23435,7 +23514,7 @@ return {
         ["17790"] = "necropotence",
         ["17791"] = "beeeees!",
         ["17792"] = "shadow curse",
-        ["17793"] = "shamanic tongues",
+        ["17793"] = "shamanic tongue",
         ["178"] = "wrath of the forest walker",
         ["179"] = "gift of sylvan spirits",
         ["180"] = "hand of piety",
@@ -23624,7 +23703,7 @@ return {
         ["314"] = "veteran's wrath",
         ["315"] = "planar durability",
         ["317"] = "dire charm (animal)",
-        ["318"] = "dire charm",
+        ["318"] = "dire charm (undead)",
         ["319"] = "touch of the divine",
         ["320"] = "swarm of decay",
         ["3202"] = "pet discipline",
@@ -23821,7 +23900,7 @@ return {
         ["452"] = "prolonged destruction",
         ["454"] = "hastened empathic fury",
         ["455"] = "convergence of spirits",
-        ["456"] = "teleport bind",
+        ["456"] = "teleport bind (wizard)",
         ["457"] = "quickened paragon of spirit",
         ["458"] = "warder's gift",
         ["459"] = "gelid rending",
@@ -24047,7 +24126,7 @@ return {
         ["7001"] = "zan fi's whistle",
         ["7002"] = "summon remains",
         ["7007"] = "summon remains",
-        ["7009"] = "teleport bind",
+        ["7009"] = "teleport bind (druid)",
         ["701"] = "armor of the inquisitor",
         ["702"] = "hand of disruption",
         ["703"] = "quickened death bloom",
@@ -25171,13 +25250,14 @@ return {
     },
     special = {
       byName = {
-        ["alternately advanced firework"] = {
+        ["alternately advanced fireworks"] = {
           {
             classes = 65535,
+            databaseName = "Alternately Advanced Firework",
             firstRankId = 18994,
             id = 17788,
             maxRank = 1,
-            name = "Alternately Advanced Firework",
+            name = "Alternately Advanced Fireworks",
           },
         },
         ["armor of experience"] = {
@@ -25729,7 +25809,7 @@ return {
         ["1685"] = "knowledge of alaran culture - advanced",
         ["1687"] = "summon tome of the hero's journey",
         ["17785"] = "consume item",
-        ["17788"] = "alternately advanced firework",
+        ["17788"] = "alternately advanced fireworks",
         ["17789"] = "consume experience",
         ["182"] = "summon personal tribute master",
         ["2000"] = "armor of experience",

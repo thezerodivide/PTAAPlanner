@@ -8,7 +8,7 @@ local mq = require('mq')
 local ImGui = require('ImGui')
 
 local APP_NAME = 'Project Triune AA Planner'
-local VERSION = '0.2.4'
+local VERSION = '1.0.0'
 local open = true
 
 -- Authoritative Project Triune prerequisite data generated from the server database.
@@ -18,11 +18,14 @@ local prereqDB = nil
 local prereqDBLoadError = nil
 do
     local ok, data = pcall(require, 'PTAAPrereqData')
-    if ok and type(data) == 'table' and tonumber(data.schemaVersion) == 1 then
+    if ok and type(data) == 'table' and tonumber(data.schemaVersion) == 2
+        and data.prerequisiteRangeCoverage == 'explicit' then
         prereqDB = data
     else
         prereqDBLoadError = ok
-            and ('PTAAPrereqData returned unsupported data/schema: ' .. tostring(data and data.schemaVersion))
+            and string.format('PTAAPrereqData returned unsupported data/schema: schema=%s coverage=%s',
+                tostring(data and data.schemaVersion),
+                tostring(data and data.prerequisiteRangeCoverage))
             or tostring(data)
     end
 end
@@ -58,6 +61,8 @@ local state = {
     catalogByKey = {},
     catalogOccurrenceCounts = {},
     catalogGeneration = 0,
+    catalogClassEvidenceGeneration = -1,
+    catalogClassMask = 0,
     descriptionCache = {},
     descriptionIdentity = {},
     descriptionExpanded = {},
@@ -85,7 +90,9 @@ local state = {
     autoSpendEnabled = false,
     skipUnmetPrerequisites = false,
     skipUnresolvedAAs = false, -- opt-in; only failed recoverable pre-Train attempts
+    autoAddPrerequisites = false, -- opt-in; queue edits are transactional/all-or-nothing
     unresolvedSkips = {}, -- transient exact occurrence + rank + plan generation
+    nextPrerequisiteTransactionID = 0,
     aaPoints = 0,
     queueCost = 0,
     queueCostComplete = true,
@@ -247,6 +254,7 @@ local function buildCharacterDataText()
     lines[#lines + 1] = string.format('  compactMode = %s,', tostring(state.compactMode == true))
     lines[#lines + 1] = string.format('  skipUnmetPrerequisites = %s,', tostring(state.skipUnmetPrerequisites == true))
     lines[#lines + 1] = string.format('  skipUnresolvedAAs = %s,', tostring(state.skipUnresolvedAAs == true))
+    lines[#lines + 1] = string.format('  autoAddPrerequisites = %s,', tostring(state.autoAddPrerequisites == true))
     lines[#lines + 1] = string.format('  safetyCheckCasting = %s,', tostring(state.safetyCheckCasting == true))
     lines[#lines + 1] = string.format('  safetyCheckMoving = %s,', tostring(state.safetyCheckMoving == true))
     lines[#lines + 1] = string.format('  safetyCheckNavigating = %s,', tostring(state.safetyCheckNavigating == true))
@@ -575,6 +583,9 @@ local function writeCharacterData()
         if data.skipUnresolvedAAs ~= (state.skipUnresolvedAAs == true) then
             return false, 'Character-state verification failed: unresolved-AA setting did not match.'
         end
+        if data.autoAddPrerequisites ~= (state.autoAddPrerequisites == true) then
+            return false, 'Character-state verification failed: automatic-prerequisite setting did not match.'
+        end
         return true
     end)
     if ok then state.dirty = false end
@@ -589,6 +600,9 @@ local function loadCharacterSettings(data)
     end
     if type(data.skipUnresolvedAAs) == 'boolean' then
         state.skipUnresolvedAAs = data.skipUnresolvedAAs
+    end
+    if type(data.autoAddPrerequisites) == 'boolean' then
+        state.autoAddPrerequisites = data.autoAddPrerequisites
     end
     if type(data.safetyCheckCasting) == 'boolean' then state.safetyCheckCasting = data.safetyCheckCasting end
     if type(data.safetyCheckMoving) == 'boolean' then state.safetyCheckMoving = data.safetyCheckMoving end
@@ -755,61 +769,268 @@ local function prereqDBTabKey(tab)
     return nil
 end
 
+function normalizedPrerequisiteName(name)
+    return tostring(name or ''):lower():gsub('^%s+', ''):gsub('%s+$', ''):gsub('%s+', ' ')
+end
+
+function prerequisiteDBRawCandidates(name, tab)
+    local tabKey = prereqDBTabKey(tab)
+    if not tabKey then return nil, 'invalid AA tab ' .. tostring(tab) end
+    local tabData = prereqDB and prereqDB.tabs and prereqDB.tabs[tabKey]
+    if type(tabData) ~= 'table' or type(tabData.byName) ~= 'table' then
+        return nil, 'database tab data missing for ' .. tostring(tabKey)
+    end
+    local candidates = tabData.byName[normalizedPrerequisiteName(name)]
+    if type(candidates) ~= 'table' or #candidates == 0 then
+        return nil, string.format('no database record for %s in %s', tostring(name), tostring(tabKey))
+    end
+    return candidates
+end
+
+function classMaskIsSingleBit(mask)
+    mask = math.floor(tonumber(mask) or 0)
+    if mask <= 0 then return false end
+    while mask > 1 do
+        if mask % 2 ~= 0 then return false end
+        mask = math.floor(mask / 2)
+    end
+    return true
+end
+
+function classMasksOverlap(left, right)
+    left, right = math.floor(tonumber(left) or 0), math.floor(tonumber(right) or 0)
+    while left > 0 and right > 0 do
+        if left % 2 == 1 and right % 2 == 1 then return true end
+        left, right = math.floor(left / 2), math.floor(right / 2)
+    end
+    return false
+end
+
+function classMaskUnion(left, right)
+    left, right = math.floor(tonumber(left) or 0), math.floor(tonumber(right) or 0)
+    local result, bit = 0, 1
+    while left > 0 or right > 0 do
+        if left % 2 == 1 or right % 2 == 1 then result = result + bit end
+        left, right, bit = math.floor(left / 2), math.floor(right / 2), bit * 2
+    end
+    return result
+end
+
+function catalogClassEvidenceMask()
+    if tonumber(state.catalogClassEvidenceGeneration) == tonumber(state.catalogGeneration) then
+        return tonumber(state.catalogClassMask) or 0
+    end
+    local mask = 0
+    for _, entry in ipairs(state.catalog or {}) do
+        local candidates = prerequisiteDBRawCandidates(entry.name, entry.tab)
+        if type(candidates) == 'table' and #candidates == 1 then
+            local candidateMask = tonumber(candidates[1].classes) or 0
+            if classMaskIsSingleBit(candidateMask) then mask = classMaskUnion(mask, candidateMask) end
+        end
+    end
+    state.catalogClassMask = mask
+    state.catalogClassEvidenceGeneration = state.catalogGeneration
+    if appendSupportLog then
+        appendSupportLog(string.format('[PTAAPlanner] PREREQ CLASS EVIDENCE | Generation=%d | Mask=%d',
+            tonumber(state.catalogGeneration) or 0, mask))
+    end
+    return mask
+end
+
+function classFilteredPrerequisiteCandidates(name, tab, rawCandidates)
+    rawCandidates = rawCandidates or select(1, prerequisiteDBRawCandidates(name, tab))
+    if type(rawCandidates) ~= 'table' then return rawCandidates end
+    local evidence = catalogClassEvidenceMask()
+    if evidence <= 0 then return rawCandidates end
+    local filtered = {}
+    for _, record in ipairs(rawCandidates) do
+        local classes = tonumber(record.classes) or 0
+        -- A zero mask is not usable negative evidence and must never exclude.
+        if classes == 0 or classMasksOverlap(classes, evidence) then filtered[#filtered + 1] = record end
+    end
+    return #filtered > 0 and filtered or rawCandidates
+end
+
+function maxRankFilteredPrerequisiteCandidates(entry, candidates)
+    if type(candidates) ~= 'table' or #candidates <= 1 then return candidates end
+    local liveEntry = entry and state.catalogByKey[entryIdentity(entry)] or nil
+    local maxRank = tonumber(entry and entry.maxRank) or tonumber(liveEntry and liveEntry.maxRank) or 0
+    if maxRank <= 0 then return candidates end
+    local filtered = {}
+    for _, record in ipairs(candidates) do
+        if tonumber(record.maxRank) == maxRank then filtered[#filtered + 1] = record end
+    end
+    return #filtered > 0 and filtered or candidates
+end
+
+function knownPrerequisiteDBIDForEntry(entry)
+    local raw, err = prerequisiteDBRawCandidates(entry and entry.name, entry and entry.tab)
+    if not raw then return nil, nil, err end
+    local mapped = tonumber(state.descriptionIdentity[entryIdentity(entry)])
+    if mapped then
+        for _, record in ipairs(raw) do
+            if tonumber(record.id) == mapped then return mapped, 'selected-row', nil, raw end
+        end
+        return nil, nil, string.format('selected-row AA ID %d does not match Triune candidates for %s',
+            mapped, tostring(entry and entry.name)), raw
+    end
+    local candidates = classFilteredPrerequisiteCandidates(entry and entry.name, entry and entry.tab, raw)
+    local classCandidateCount = #candidates
+    candidates = maxRankFilteredPrerequisiteCandidates(entry, candidates)
+    if #candidates == 1 then
+        local resolution = 'unique-name+tab'
+        if #raw > 1 then
+            resolution = classCandidateCount > 1 and 'catalog-max-rank-evidence' or 'catalog-class-evidence'
+        end
+        return tonumber(candidates[1].id), resolution, nil, raw
+    end
+    return nil, nil, nil, raw
+end
+
 local function prereqDBRuleSignature(rule)
     if type(rule) ~= 'table' or type(rule.requires) ~= 'table' or #rule.requires == 0 then
         return 'none'
     end
     local parts = {}
     for _, req in ipairs(rule.requires) do
-        parts[#parts + 1] = string.format('%s|%d',
-            tostring(req.name or ('#' .. tostring(req.id or 0))):lower(),
+        parts[#parts + 1] = string.format('%d|%s|%d',
+            tonumber(req.id) or 0, tostring(req.name or ('#' .. tostring(req.id or 0))):lower(),
             tonumber(req.points) or 0)
     end
     table.sort(parts)
     return table.concat(parts, '+')
 end
 
-local function prereqDBRuleForRank(record, requestedRank)
-    if type(record) ~= 'table' then return nil, 'record missing' end
-    local rules = record.prerequisiteRules
-    if type(rules) ~= 'table' or #rules == 0 then
-        return { minRank = 1, maxRank = tonumber(record.maxRank) or 1, requires = {} }
-    end
-
-    requestedRank = math.max(1, tonumber(requestedRank) or 1)
-    for _, rule in ipairs(rules) do
-        local minRank = tonumber(rule.minRank) or 1
-        local maxRank = tonumber(rule.maxRank) or minRank
-        if requestedRank >= minRank and requestedRank <= maxRank then
-            return rule
+function prereqDBRequirements(rule)
+    local requirements = {}
+    for index, req in ipairs(type(rule) == 'table' and rule.requires or {}) do
+        local id = tonumber(req and req.id) or 0
+        local points = tonumber(req and req.points) or 0
+        local name = req and tostring(req.name or '') or ''
+        if id <= 0 or points <= 0 or name == '' then
+            return nil, string.format('database prerequisite %d is unresolved or malformed', index)
         end
+        requirements[#requirements + 1] = { id = id, name = name, points = points }
     end
-    return nil, string.format('no prerequisite rule covers requested rank %d', requestedRank)
+    return requirements
 end
 
-local function lookupPrerequisiteDB(name, tab, aaID, requestedRank)
+function prereqDBLookupResult(record, rule, resolution, requestedRank, candidateIDs)
+    local requirements, err = prereqDBRequirements(rule)
+    if not requirements then return nil, err end
+    local result = {
+        source = 'TriuneDB', resolution = resolution,
+        dbID = tonumber(record and record.id) or 0,
+        candidateIDs = candidateIDs,
+        requestedRank = tonumber(requestedRank) or 1,
+        ruleRange = record and string.format('%d-%d', tonumber(rule.minRank) or 0,
+            tonumber(rule.maxRank) or 0) or 'candidate-specific',
+        hasPrerequisite = #requirements > 0,
+        requirements = requirements,
+    }
+    local first = requirements[1]
+    if first then
+        result.requiredID, result.requiredName, result.requiredRank = first.id, first.name, first.points
+    end
+    return result
+end
+
+function prerequisiteResultRequirements(result)
+    if type(result) ~= 'table' then return {} end
+    if type(result.requirements) == 'table' then return result.requirements end
+    if result.hasPrerequisite then
+        return {{ id = result.requiredID, name = result.requiredName, points = result.requiredRank }}
+    end
+    return {}
+end
+
+function prerequisiteRequirementsText(result)
+    local parts = {}
+    for _, req in ipairs(prerequisiteResultRequirements(result)) do
+        parts[#parts + 1] = string.format('%s rank %d', tostring(req.name), tonumber(req.points) or 0)
+    end
+    return #parts > 0 and table.concat(parts, ' + ') or 'none'
+end
+
+local function prereqDBRuleForRank(record, requestedRank)
+    if type(record) ~= 'table' then return nil, 'record missing' end
+    local recordMaxRank = tonumber(record.maxRank)
+    if not recordMaxRank or recordMaxRank < 1 or recordMaxRank ~= math.floor(recordMaxRank) then
+        return nil, 'record max rank is missing or malformed'
+    end
+
+    requestedRank = tonumber(requestedRank)
+    if not requestedRank or requestedRank < 1 or requestedRank ~= math.floor(requestedRank) then
+        return nil, 'requested rank is missing or malformed'
+    end
+    if requestedRank > recordMaxRank then
+        return nil, string.format('requested rank %d exceeds database max rank %d',
+            requestedRank, recordMaxRank)
+    end
+
+    local rules = record.prerequisiteRules
+    if type(rules) ~= 'table' or #rules == 0 then
+        return { minRank = 1, maxRank = recordMaxRank, requires = {} }
+    end
+
+    local expectedMinRank = 1
+    local selectedRule = nil
+    for index, rule in ipairs(rules) do
+        if type(rule) ~= 'table' then
+            return nil, string.format('prerequisite rule %d is malformed', index)
+        end
+        local minRank = tonumber(rule.minRank)
+        local maxRank = tonumber(rule.maxRank)
+        if not minRank or not maxRank or minRank ~= math.floor(minRank)
+            or maxRank ~= math.floor(maxRank) or minRank < 1 or maxRank < minRank
+            or maxRank > recordMaxRank then
+            return nil, string.format('prerequisite rule %d has malformed range', index)
+        end
+        if minRank ~= expectedMinRank then
+            local problem = minRank < expectedMinRank and 'overlaps a prior range' or 'leaves a coverage gap'
+            return nil, string.format('prerequisite rule %d %s before rank %d',
+                index, problem, minRank)
+        end
+        if type(rule.requires) ~= 'table' then
+            return nil, string.format('prerequisite rule %d has malformed requirements', index)
+        end
+        if requestedRank >= minRank and requestedRank <= maxRank then
+            selectedRule = rule
+        end
+        expectedMinRank = maxRank + 1
+    end
+    if expectedMinRank ~= recordMaxRank + 1 then
+        return nil, string.format('prerequisite rules leave a coverage gap from rank %d through %d',
+            expectedMinRank, recordMaxRank)
+    end
+    if not selectedRule then
+        return nil, string.format('no prerequisite rule covers requested rank %d', requestedRank)
+    end
+    return selectedRule
+end
+
+local function lookupPrerequisiteDB(name, tab, aaID, requestedRank, liveMaxRank)
     if not prereqDB then
         return nil, 'PTAAPrereqData is not loaded: ' .. tostring(prereqDBLoadError or 'unknown error')
     end
 
     local tabKey = prereqDBTabKey(tab)
-    if not tabKey then return nil, 'invalid AA tab ' .. tostring(tab) end
-    local tabData = prereqDB.tabs and prereqDB.tabs[tabKey]
-    if type(tabData) ~= 'table' or type(tabData.byName) ~= 'table' then
-        return nil, 'database tab data missing for ' .. tostring(tabKey)
-    end
-
-    local key = tostring(name or ''):lower():gsub('^%s+', ''):gsub('%s+$', ''):gsub('%s+', ' ')
-    local candidates = tabData.byName[key]
-    if type(candidates) ~= 'table' or #candidates == 0 then
-        return nil, string.format('no database record for %s in %s', tostring(name), tostring(tabKey))
+    local rawCandidates, candidateError = prerequisiteDBRawCandidates(name, tab)
+    if not rawCandidates then return nil, candidateError end
+    local candidates = classFilteredPrerequisiteCandidates(name, tab, rawCandidates)
+    if tonumber(liveMaxRank) and tonumber(liveMaxRank) > 0 then
+        candidates = maxRankFilteredPrerequisiteCandidates({
+            name = name, tab = tab, maxRank = tonumber(liveMaxRank), occurrence = 1,
+        }, candidates)
     end
 
     local selected = nil
     local resolution = nil
     aaID = tonumber(aaID) or 0
     if aaID > 0 then
-        for _, record in ipairs(candidates) do
+        -- Exact selected-row identity is validated against raw name+tab
+        -- candidates, never against a heuristic class subset.
+        for _, record in ipairs(rawCandidates) do
             if tonumber(record.id) == aaID then
                 selected = record
                 resolution = 'id+tab+name'
@@ -820,39 +1041,13 @@ local function lookupPrerequisiteDB(name, tab, aaID, requestedRank)
 
     if not selected and #candidates == 1 then
         selected = candidates[1]
-        resolution = 'unique-name+tab'
+        resolution = #rawCandidates == 1 and 'unique-name+tab' or 'catalog-class-evidence'
     end
 
     if selected then
         local rule, err = prereqDBRuleForRank(selected, requestedRank)
         if not rule then return nil, err end
-        local requires = type(rule.requires) == 'table' and rule.requires or {}
-        if #requires > 1 then
-            return nil, string.format('database record has %d simultaneous prerequisites; planner supports one', #requires)
-        end
-        if #requires == 0 then
-            return {
-                source = 'TriuneDB',
-                resolution = resolution,
-                dbID = tonumber(selected.id) or 0,
-                requestedRank = tonumber(requestedRank) or 1,
-                hasPrerequisite = false,
-            }
-        end
-        local req = requires[1]
-        if not req.name or tonumber(req.points or 0) <= 0 then
-            return nil, 'database prerequisite is unresolved or malformed'
-        end
-        return {
-            source = 'TriuneDB',
-            resolution = resolution,
-            dbID = tonumber(selected.id) or 0,
-            requestedRank = tonumber(requestedRank) or 1,
-            hasPrerequisite = true,
-            requiredID = tonumber(req.id) or 0,
-            requiredName = tostring(req.name),
-            requiredRank = tonumber(req.points) or 0,
-        }
+        return prereqDBLookupResult(selected, rule, resolution, requestedRank)
     end
 
     -- Multiple same-name records in the same tab are safe only when every
@@ -876,35 +1071,8 @@ local function lookupPrerequisiteDB(name, tab, aaID, requestedRank)
         end
     end
 
-    local requires = type(consensusRule.requires) == 'table' and consensusRule.requires or {}
-    if #requires > 1 then
-        return nil, string.format('database consensus has %d simultaneous prerequisites; planner supports one', #requires)
-    end
-    if #requires == 0 then
-        return {
-            source = 'TriuneDB',
-            resolution = 'same-name-tab-consensus',
-            dbID = 0,
-            candidateIDs = table.concat(candidateIDs, ','),
-            requestedRank = tonumber(requestedRank) or 1,
-            hasPrerequisite = false,
-        }
-    end
-    local req = requires[1]
-    if not req.name or tonumber(req.points or 0) <= 0 then
-        return nil, 'database consensus prerequisite is unresolved or malformed'
-    end
-    return {
-        source = 'TriuneDB',
-        resolution = 'same-name-tab-consensus',
-        dbID = 0,
-        candidateIDs = table.concat(candidateIDs, ','),
-        requestedRank = tonumber(requestedRank) or 1,
-        hasPrerequisite = true,
-        requiredID = tonumber(req.id) or 0,
-        requiredName = tostring(req.name),
-        requiredRank = tonumber(req.points) or 0,
-    }
+    return prereqDBLookupResult(nil, consensusRule, 'same-name-tab-consensus', requestedRank,
+        table.concat(candidateIDs, ','))
 end
 
 local function runPrereqDBLookup(args)
@@ -939,13 +1107,11 @@ local function runPrereqDBLookup(args)
         return false
     end
 
-    local prereqText = result.hasPrerequisite
-        and string.format('%s rank %d', tostring(result.requiredName), tonumber(result.requiredRank) or 0)
-        or 'none'
+    local prereqText = prerequisiteRequirementsText(result)
     local line = string.format(
-        '[PTAAPlanner] PREREQ DB | AA=%s | Tab=%s | LiveID=%d | DBID=%d | Rank=%d | Resolution=%s | Prerequisite=%s | CandidateIDs=%s | RESULT=PASS',
+        '[PTAAPlanner] PREREQ DB | AA=%s | Tab=%s | LiveID=%d | DBID=%d | Rank=%d | RuleRange=%s | Resolution=%s | Prerequisite=%s | CandidateIDs=%s | RESULT=PASS',
         tostring(name), TAB_NAMES[tab], liveID, tonumber(result.dbID) or 0,
-        requestedRank, tostring(result.resolution), prereqText,
+        requestedRank, tostring(result.ruleRange or 'unknown'), tostring(result.resolution), prereqText,
         tostring(result.candidateIDs or 'n/a'))
     appendSupportLog(line)
     print('\at[AA Planner Prereq DB]\ax ' .. line)
@@ -1004,6 +1170,8 @@ local function getPrerequisiteStructure(name, tab, requestedRank, occurrence)
         source = 'TriuneDB',
         resolution = dbResult.resolution,
         dbID = tonumber(dbResult.dbID) or 0,
+        ruleRange = dbResult.ruleRange,
+        requirements = prerequisiteResultRequirements(dbResult),
     }
 
     if result.hasPrerequisite then
@@ -1014,12 +1182,10 @@ local function getPrerequisiteStructure(name, tab, requestedRank, occurrence)
 
     state.prerequisiteCache[cacheKey] = result
     appendSupportLog(string.format(
-        'PREREQ DB STRUCT | AA=%s | Tab=%s | LiveID=%d | DBID=%d | Rank=%d | Resolution=%s | Prerequisite=%s | RESULT=PASS',
+        'PREREQ DB STRUCT | AA=%s | Tab=%s | LiveID=%d | DBID=%d | Rank=%d | RuleRange=%s | Resolution=%s | Prerequisite=%s | RESULT=PASS',
         tostring(name), tostring(TAB_NAMES[tab] or tab), liveID, tonumber(result.dbID) or 0,
-        requestedRank, tostring(result.resolution),
-        result.hasPrerequisite
-            and string.format('%s rank %d', tostring(result.requiredName), tonumber(result.requiredRank) or 0)
-            or 'none'))
+        requestedRank, tostring(result.ruleRange or 'unknown'), tostring(result.resolution),
+        prerequisiteRequirementsText(result)))
     return result
 end
 
@@ -1033,18 +1199,19 @@ local function getCharacterAARank(name, id)
     -- the visible current rank (commonly 0). This lets us distinguish
     -- "known and untrained" from "rank could not be resolved" without ever
     -- falling back to the unreliable global Rank field.
-    local personal = mq.TLO.Me.AltAbility(name)
-    if personal and personal() then
-        local rank = tonumber(safeAAValue(personal, 'Rank', nil))
-        if rank ~= nil then return rank, 'Me.AltAbility(name)' end
-    end
-
+    local personal
     if tonumber(id) and tonumber(id) > 0 then
         personal = mq.TLO.Me.AltAbility(tonumber(id))
         if personal and personal() then
             local rank = tonumber(safeAAValue(personal, 'Rank', nil))
             if rank ~= nil then return rank, 'Me.AltAbility(id)' end
         end
+    end
+
+    personal = mq.TLO.Me.AltAbility(name)
+    if personal and personal() then
+        local rank = tonumber(safeAAValue(personal, 'Rank', nil))
+        if rank ~= nil then return rank, 'Me.AltAbility(name)' end
     end
 
     local cached = state.catalogByName[tostring(name or ''):lower()]
@@ -1072,31 +1239,26 @@ local function getPrerequisiteStatus(name, tab, requestedRank, occurrence)
         }
     end
 
-    local currentRank, rankSource = getCharacterAARank(structure.requiredName, structure.requiredID)
-    if currentRank == nil then
-        return 'unknown', {
+    local firstUnmet = nil
+    for _, requirement in ipairs(prerequisiteResultRequirements(structure)) do
+        local currentRank, rankSource = getCharacterAARank(requirement.name, requirement.id)
+        local info = {
             hasPrerequisite = true,
-            requiredID = structure.requiredID,
-            requiredName = structure.requiredName,
-            requiredRank = structure.requiredRank,
-            reason = 'character prerequisite rank could not be resolved',
+            requiredID = requirement.id,
+            requiredName = requirement.name,
+            requiredRank = requirement.points,
+            currentRank = currentRank,
+            rankSource = rankSource,
+            requirements = structure.requirements,
         }
+        if currentRank == nil then
+            info.reason = 'character prerequisite rank could not be resolved'
+            return 'unknown', info
+        end
+        if currentRank < requirement.points and not firstUnmet then firstUnmet = info end
     end
-
-    local info = {
-        hasPrerequisite = true,
-        requiredID = structure.requiredID,
-        requiredName = structure.requiredName,
-        requiredRank = structure.requiredRank,
-        currentRank = currentRank,
-        rankSource = rankSource,
-    }
-
-    if currentRank < structure.requiredRank then
-        return 'unmet', info
-    end
-
-    return 'met', info
+    if firstUnmet then return 'unmet', firstUnmet end
+    return 'met', { hasPrerequisite = true, requirements = structure.requirements }
 end
 
 local function unresolvedSkipKey(entry, rank)
@@ -1610,6 +1772,8 @@ local function refreshCatalog(preserveUnresolvedSkips)
     state.pendingDescription = nil
     state.prerequisiteCache = {}
     state.prerequisiteRuntimeStatus = {}
+    state.catalogClassEvidenceGeneration = -1
+    state.catalogClassMask = 0
     state.catalog = {}
     state.catalogByName = {}
     state.catalogByKey = {}
@@ -1674,20 +1838,388 @@ local function logAddPrereqDebug(message)
     appendSupportLog('[PTAAPlanner] ADD PREREQ ' .. tostring(message or ''))
 end
 
+local function logAutoPrerequisiteTransaction(token, message)
+    if not appendSupportLog then return end
+    appendSupportLog(string.format('[PTAAPlanner] AUTO PREREQ TXN | Token=%s | %s',
+        tostring(token or 'none'), tostring(message or '')))
+end
+
+local prerequisiteRecordIndex = nil
+
+local function getPrerequisiteRecordByID(id)
+    id = tonumber(id) or 0
+    if id <= 0 then return nil, nil, 'prerequisite reference has no valid AA ID' end
+    if not prerequisiteRecordIndex then
+        prerequisiteRecordIndex = {}
+        local tabKeys = { general = 1, archetype = 2, class = 3, special = 4 }
+        for tabKey, tab in pairs(tabKeys) do
+            local tabData = prereqDB and prereqDB.tabs and prereqDB.tabs[tabKey]
+            for _, records in pairs((tabData and tabData.byName) or {}) do
+                if type(records) == 'table' then
+                    for _, record in ipairs(records) do
+                        local recordID = tonumber(record and record.id) or 0
+                        if recordID > 0 then
+                            local existing = prerequisiteRecordIndex[recordID]
+                            if existing and existing.record ~= record then
+                                prerequisiteRecordIndex[recordID] = { duplicate = true }
+                            elseif not existing then
+                                prerequisiteRecordIndex[recordID] = { record = record, tab = tab }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local indexed = prerequisiteRecordIndex[id]
+    if not indexed then return nil, nil, string.format('referenced prerequisite AA ID %d is absent from Triune data', id) end
+    if indexed.duplicate then return nil, nil, string.format('referenced prerequisite AA ID %d is duplicated in Triune data', id) end
+    return indexed.record, indexed.tab
+end
+
+local function prerequisiteDBCandidatesForEntry(entry)
+    local raw, err = prerequisiteDBRawCandidates(entry and entry.name, entry and entry.tab)
+    if not raw then return nil, err end
+    return classFilteredPrerequisiteCandidates(entry and entry.name, entry and entry.tab, raw), nil, raw
+end
+
+local function transactionDBIDForCatalogEntry(entry)
+    local known, resolution, candidateError, raw = knownPrerequisiteDBIDForEntry(entry)
+    if candidateError then return nil, 'error', candidateError end
+    if known then
+        if tostring(resolution):find('catalog-', 1, true) then
+            logAutoPrerequisiteTransaction('RESOLUTION', string.format(
+                'AA=%s | Tab=%s | DBID=%d | Resolution=%s | ClassMask=%d | LiveMaxRank=%s',
+                tostring(entry.name), tostring(TAB_NAMES[entry.tab] or entry.tab), known,
+                resolution, catalogClassEvidenceMask(), tostring(entry.maxRank or 'unknown')))
+        end
+        return known, 'resolved'
+    end
+    local key = entryIdentity(entry)
+    local cachedError = state.descriptionCache[key] and state.descriptionCache[key].error
+    if cachedError then return nil, 'error', cachedError end
+    return nil, 'pending', nil, entry
+end
+
+function transactionPrerequisiteConsensus(entry, currentRank, targetRank)
+    currentRank, targetRank = tonumber(currentRank) or 0, tonumber(targetRank) or 0
+    if targetRank < 1 or currentRank > targetRank then
+        return false, 'transaction rank range is malformed'
+    end
+    for rank = currentRank + 1, targetRank do
+        local result, err = lookupPrerequisiteDB(entry.name, entry.tab, 0, rank, entry.maxRank)
+        if not result then return false, err end
+    end
+    return true
+end
+
+local function transactionCatalogEntryForDBRecord(record, tab)
+    local matches = {}
+    for _, catalogAA in ipairs(state.catalog) do
+        if tonumber(catalogAA.tab) == tonumber(tab)
+            and normalizedCatalogName(catalogAA.name) == normalizedCatalogName(record.name) then
+            matches[#matches + 1] = catalogAA
+        end
+    end
+    if #matches == 0 then
+        return nil, 'error', string.format('required AA %s (DB ID %d) is not visible in the live catalog',
+            tostring(record.name), tonumber(record.id) or 0)
+    end
+
+    local unresolved = nil
+    local selected = nil
+    for _, catalogAA in ipairs(matches) do
+        local mapped, status, reason, pendingEntry = transactionDBIDForCatalogEntry(catalogAA)
+        if status == 'error' then return nil, status, reason end
+        if status == 'pending' then unresolved = unresolved or pendingEntry
+        elseif tonumber(mapped) == tonumber(record.id) then
+            if selected then
+                return nil, 'error', string.format('multiple live rows map to prerequisite AA ID %d', tonumber(record.id) or 0)
+            end
+            selected = catalogAA
+        end
+    end
+    if selected then return selected, 'resolved' end
+    if unresolved then return nil, 'pending', nil, unresolved end
+    return nil, 'error', string.format('no live row for %s maps to prerequisite AA ID %d',
+        tostring(record.name), tonumber(record.id) or 0)
+end
+
+local function transactionNodeIndex(nodes, token)
+    for index, node in ipairs(nodes) do
+        if node.token == token then return index end
+    end
+    return nil
+end
+
+local function transactionIdentityNode(nodes, identity)
+    for _, node in ipairs(nodes) do
+        if entryIdentity(node.entry) == identity then return node end
+    end
+    return nil
+end
+
+local function transactionEffectiveTarget(entry)
+    local _, maxRank = getAAProgress(entry)
+    maxRank = tonumber(maxRank) or 0
+    if tostring(entry.rank or ''):upper() == 'M' then
+        if maxRank <= 0 then return nil, 'maximum rank is unresolved' end
+        return maxRank
+    end
+    local target = tonumber(entry.rank)
+    if not target or target < 1 or target ~= math.floor(target) then
+        return nil, 'target rank is malformed'
+    end
+    if maxRank > 0 and target > maxRank then
+        return nil, string.format('target rank %d exceeds live maximum rank %d', target, maxRank)
+    end
+    return target
+end
+
+local function buildAutomaticPrerequisiteTransaction(aa, transactionToken)
+    local nodes = {}
+    local seenIdentities = {}
+    for _, entry in ipairs(state.plan) do
+        local copied = copyPlan({ entry })[1]
+        local identity = entryIdentity(copied)
+        if seenIdentities[identity] then
+            return nil, 'error', 'the existing queue contains a duplicate AA occurrence'
+        end
+        seenIdentities[identity] = true
+        nodes[#nodes + 1] = { token = 'existing:' .. identity, entry = copied }
+    end
+
+    local targetEntry = {
+        name = aa.name,
+        rank = tonumber(aa.maxRank or 0) > 0 and tostring(tonumber(aa.maxRank)) or 'M',
+        maxRank = tonumber(aa.maxRank) or 0,
+        tab = tonumber(aa.tab) or 0,
+        occurrence = math.max(1, tonumber(aa.occurrence) or 1),
+    }
+    local targetIdentity = entryIdentity(targetEntry)
+    if seenIdentities[targetIdentity] then return nil, 'error', aa.name .. ' is already in the priority list' end
+
+    local requestedRank, targetRankError = transactionEffectiveTarget(targetEntry)
+    if not requestedRank then return nil, 'error', targetRankError end
+    local currentTargetRank = tonumber(aa.windowRank)
+    if currentTargetRank == nil then currentTargetRank = select(1, getAAProgress(aa)) end
+    if currentTargetRank == nil then
+        return nil, 'error', string.format('current rank of %s could not be resolved', tostring(targetEntry.name))
+    end
+
+    local targetID, targetStatus, targetError, pendingEntry = transactionDBIDForCatalogEntry(targetEntry)
+    if targetStatus ~= 'resolved' then
+        local consensus, consensusError = transactionPrerequisiteConsensus(
+            targetEntry, currentTargetRank, requestedRank)
+        if consensus then
+            targetID, targetStatus = 0, 'resolved'
+            logAutoPrerequisiteTransaction(transactionToken, string.format(
+                'IDENTITY BYPASS | AA=%s | Tab=%s | Occurrence=%d | Current=%d | Target=%d | Resolution=prerequisite-consensus | ExactRowRead=false',
+                tostring(targetEntry.name), tostring(TAB_NAMES[targetEntry.tab] or targetEntry.tab),
+                targetEntry.occurrence, currentTargetRank, requestedRank))
+        else
+            logAutoPrerequisiteTransaction(transactionToken, string.format(
+                'IDENTITY REQUIRED | AA=%s | Tab=%s | Occurrence=%d | Reason=%s',
+                tostring(targetEntry.name), tostring(TAB_NAMES[targetEntry.tab] or targetEntry.tab),
+                targetEntry.occurrence, tostring(consensusError or targetError or 'candidate rules differ')))
+            return nil, targetStatus, targetError, pendingEntry
+        end
+    end
+    if targetID > 0 then
+        local targetRecord, targetTab, recordError = getPrerequisiteRecordByID(targetID)
+        if not targetRecord then return nil, 'error', recordError end
+        if tonumber(targetTab) ~= tonumber(targetEntry.tab)
+            or normalizedCatalogName(targetRecord.name) ~= normalizedCatalogName(targetEntry.name) then
+            return nil, 'error', string.format('selected-row AA ID %d disagrees with target identity %s [%s]',
+                tonumber(targetID) or 0, tostring(targetEntry.name), tostring(TAB_NAMES[targetEntry.tab] or targetEntry.tab))
+        end
+    end
+
+    local targetToken = 'target:' .. targetIdentity
+    nodes[#nodes + 1] = { token = targetToken, entry = targetEntry, dbID = targetID }
+    local actions = {}
+    local visiting = {}
+
+    local ensurePrerequisites
+    ensurePrerequisites = function(nodeToken, dbID, requestedRank, depth)
+        depth = tonumber(depth) or 0
+        if depth > 32 then return nil, 'prerequisite chain exceeds the depth cap of 32' end
+        dbID = tonumber(dbID) or 0
+        if visiting[dbID] then return nil, string.format('prerequisite cycle detected at AA ID %d', dbID) end
+        visiting[dbID] = true
+
+        local nodeIndex = transactionNodeIndex(nodes, nodeToken)
+        local node = nodeIndex and nodes[nodeIndex] or nil
+        if not node then visiting[dbID] = nil; return nil, 'transaction node disappeared while planning' end
+
+        local liveNode = state.catalogByKey[entryIdentity(node.entry)]
+        local currentNodeRank = liveNode and tonumber(liveNode.windowRank) or nil
+        if currentNodeRank == nil then currentNodeRank = select(1, getCharacterAARank(node.entry.name, dbID)) end
+        if currentNodeRank == nil then
+            visiting[dbID] = nil
+            return nil, string.format('current rank of %s could not be resolved', tostring(node.entry.name))
+        end
+
+        local requirements = {}
+        local requirementByID = {}
+        for rank = currentNodeRank + 1, requestedRank do
+            local dbResult, dbError = lookupPrerequisiteDB(node.entry.name, node.entry.tab, dbID, rank,
+                liveNode and liveNode.maxRank or node.entry.maxRank)
+            if not dbResult then
+                visiting[dbID] = nil
+                return nil, string.format('%s prerequisite lookup failed at rank %d: %s',
+                    tostring(node.entry.name), rank, tostring(dbError))
+            end
+            if dbResult.hasPrerequisite then
+                for _, dbRequirement in ipairs(prerequisiteResultRequirements(dbResult)) do
+                    local requiredID = tonumber(dbRequirement.id) or 0
+                    local requiredRank = tonumber(dbRequirement.points) or 0
+                    if requiredID <= 0 or requiredRank <= 0 or not dbRequirement.name then
+                        visiting[dbID] = nil
+                        return nil, string.format('%s has a malformed prerequisite reference at rank %d',
+                            tostring(node.entry.name), rank)
+                    end
+                    local requirement = requirementByID[requiredID]
+                    if not requirement then
+                        requirement = { id = requiredID, rank = requiredRank, name = dbRequirement.name }
+                        requirementByID[requiredID] = requirement
+                        requirements[#requirements + 1] = requirement
+                    elseif normalizedCatalogName(requirement.name) ~= normalizedCatalogName(dbRequirement.name) then
+                        visiting[dbID] = nil
+                        return nil, string.format('prerequisite AA ID %d changes name across rank rules', requiredID)
+                    elseif requiredRank > requirement.rank then
+                        requirement.rank = requiredRank
+                    end
+                end
+            end
+        end
+        actions[#actions + 1] = string.format(
+            'CHECK | Token=%s | AA=%s | DBID=%d | Current=%d | Target=%d | Requirements=%d',
+            tostring(nodeToken), tostring(node.entry.name), dbID, currentNodeRank,
+            tonumber(requestedRank) or 0, #requirements)
+
+        for _, requirement in ipairs(requirements) do
+            local requiredID = requirement.id
+            local requiredRank = requirement.rank
+            local requiredRecord, requiredTab, requiredError = getPrerequisiteRecordByID(requiredID)
+            if not requiredRecord then visiting[dbID] = nil; return nil, requiredError end
+            if requiredRank > (tonumber(requiredRecord.maxRank) or 0) then
+                visiting[dbID] = nil
+                return nil, string.format('prerequisite %s requests rank %d above database maximum %s',
+                    tostring(requiredRecord.name), requiredRank, tostring(requiredRecord.maxRank))
+            end
+
+            local requiredCatalog, catalogStatus, catalogError, identityEntry =
+                transactionCatalogEntryForDBRecord(requiredRecord, requiredTab)
+            if catalogStatus ~= 'resolved' then
+                visiting[dbID] = nil
+                return nil, catalogStatus, catalogError, identityEntry
+            end
+
+            local currentRank = tonumber(requiredCatalog.windowRank)
+            local rankSource = 'AAWindowOccurrence'
+            if currentRank == nil then currentRank, rankSource = getCharacterAARank(requiredRecord.name, requiredID) end
+            if currentRank == nil then
+                visiting[dbID] = nil
+                return nil, string.format('current rank of prerequisite %s could not be resolved', tostring(requiredRecord.name))
+            end
+            if currentRank >= requiredRank then
+                actions[#actions + 1] = string.format('SATISFIED | Parent=%s | Required=%s %d | Current=%d | Source=%s',
+                    tostring(nodeToken), tostring(requiredRecord.name), requiredRank, currentRank, tostring(rankSource))
+            else
+                local requiredIdentity = entryIdentity(requiredCatalog)
+                local requiredNode = transactionIdentityNode(nodes, requiredIdentity)
+                if not requiredNode then
+                    requiredNode = {
+                        token = string.format('inserted:db:%d', requiredID),
+                        dbID = requiredID,
+                        entry = {
+                            name = requiredCatalog.name,
+                            rank = tostring(requiredRank),
+                            tab = requiredCatalog.tab,
+                            occurrence = math.max(1, tonumber(requiredCatalog.occurrence) or 1),
+                        },
+                    }
+                    nodeIndex = transactionNodeIndex(nodes, nodeToken)
+                    table.insert(nodes, nodeIndex, requiredNode)
+                    actions[#actions + 1] = string.format('INSERT | Token=%s | AA=%s | DBID=%d | Target=%d | Before=%s',
+                        requiredNode.token, tostring(requiredNode.entry.name), requiredID, requiredRank, tostring(nodeToken))
+                else
+                    requiredNode.dbID = requiredNode.dbID or requiredID
+                    local existingTarget, targetError = transactionEffectiveTarget(requiredNode.entry)
+                    if not existingTarget then visiting[dbID] = nil; return nil, string.format('%s: %s', requiredNode.entry.name, targetError) end
+                    if tostring(requiredNode.entry.rank):upper() ~= 'M' and existingTarget < requiredRank then
+                        requiredNode.entry.rank = tostring(requiredRank)
+                        actions[#actions + 1] = string.format('RAISE | Token=%s | AA=%s | From=%d | To=%d',
+                            requiredNode.token, tostring(requiredNode.entry.name), existingTarget, requiredRank)
+                    else
+                        actions[#actions + 1] = string.format('REUSE | Token=%s | AA=%s | Target=%s | Needed=%d',
+                            requiredNode.token, tostring(requiredNode.entry.name), tostring(requiredNode.entry.rank), requiredRank)
+                    end
+                    local requiredIndex = transactionNodeIndex(nodes, requiredNode.token)
+                    nodeIndex = transactionNodeIndex(nodes, nodeToken)
+                    if requiredIndex > nodeIndex then
+                        table.remove(nodes, requiredIndex)
+                        nodeIndex = transactionNodeIndex(nodes, nodeToken)
+                        table.insert(nodes, nodeIndex, requiredNode)
+                        actions[#actions + 1] = string.format('MOVE | Token=%s | AA=%s | Before=%s',
+                            requiredNode.token, tostring(requiredNode.entry.name), tostring(nodeToken))
+                    end
+                end
+
+                local recurseRank, recurseError = transactionEffectiveTarget(requiredNode.entry)
+                if not recurseRank then visiting[dbID] = nil; return nil, string.format('%s: %s', requiredNode.entry.name, recurseError) end
+                local ok, failureStatus, failureReason, failureEntry =
+                    ensurePrerequisites(requiredNode.token, requiredID, recurseRank, depth + 1)
+                if not ok then visiting[dbID] = nil; return nil, failureStatus, failureReason, failureEntry end
+            end
+        end
+
+        visiting[dbID] = nil
+        return true
+    end
+
+    local ok, failureStatus, failureReason, failureEntry =
+        ensurePrerequisites(targetToken, targetID, requestedRank, 0)
+    if not ok then
+        if failureStatus ~= 'pending' and failureStatus ~= 'error' then
+            failureReason = failureStatus or 'prerequisite transaction failed'
+            failureStatus = 'error'
+        end
+        if failureStatus == 'error' then
+            for _, action in ipairs(actions) do
+                logAutoPrerequisiteTransaction(transactionToken, 'ROLLBACK PROPOSED ' .. action)
+            end
+        end
+        return nil, failureStatus, failureReason, failureEntry
+    end
+
+    local committedPlan = {}
+    for index, node in ipairs(nodes) do
+        committedPlan[index] = copyPlan({ node.entry })[1]
+    end
+    return {
+        plan = committedPlan,
+        actions = actions,
+        targetToken = targetToken,
+        transactionToken = transactionToken,
+        addedPrerequisites = #nodes - #state.plan - 1,
+    }, 'ready'
+end
+
 
 local function validateAddPrerequisiteChain(name, beforeIndex, visited, depth, tab, requestedRank, occurrence)
     visited = visited or {}
     depth = tonumber(depth) or 0
     if depth > 32 then return false, 'prerequisite chain is unexpectedly deep' end
 
-    local key = tostring(name or ''):lower()
-    if key == '' then return false, 'AA name is empty' end
-    if visited[key] then return false, 'prerequisite chain contains a cycle at ' .. tostring(name) end
-    visited[key] = true
-
     local catalogAA = getCatalogAA(name, tab, occurrence)
     tab = tonumber(tab) or (catalogAA and tonumber(catalogAA.tab)) or 0
     occurrence = math.max(1, tonumber(occurrence) or (catalogAA and tonumber(catalogAA.occurrence)) or 1)
+    local key = catalogKey(name, tab, occurrence)
+    if normalizedPrerequisiteName(name) == '' then return false, 'AA name is empty' end
+    if visited[key] then return false, 'prerequisite chain contains a cycle at ' .. tostring(name) end
+    visited[key] = true
     requestedRank = tonumber(requestedRank)
     if not requestedRank or requestedRank <= 0 then
         local _, maxRank = getAAProgress(catalogAA or name, tab, occurrence)
@@ -1708,75 +2240,101 @@ local function validateAddPrerequisiteChain(name, beforeIndex, visited, depth, t
     if not structure.hasPrerequisite then
         visited[key] = nil
         logAddPrereqDebug(string.format(
-            '%s | Source=TriuneDB | DBID=%d | Tab=%s | Rank=%d | State=none | Decision=ALLOW',
+            '%s | Source=TriuneDB | DBID=%d | Tab=%s | Rank=%d | RuleRange=%s | State=none | Decision=ALLOW',
             tostring(name), tonumber(structure.dbID) or 0, tostring(TAB_NAMES[tab] or tab),
-            tonumber(structure.requestedRank) or 0))
+            tonumber(structure.requestedRank) or 0, tostring(structure.ruleRange or 'unknown')))
         return true
     end
 
-    logAddPrereqDebug(string.format(
-        '%s | Source=TriuneDB | DBID=%d | Tab=%s | Rank=%d | Requires=%s %d | Resolution=%s',
-        tostring(name), tonumber(structure.dbID) or 0, tostring(TAB_NAMES[tab] or tab),
-        tonumber(structure.requestedRank) or 0, tostring(structure.requiredName),
-        tonumber(structure.requiredRank) or 0, tostring(structure.resolution or 'unknown')))
+    for _, requirement in ipairs(prerequisiteResultRequirements(structure)) do
+        local requiredName = requirement.name
+        local requiredID = tonumber(requirement.id) or 0
+        local requiredRank = tonumber(requirement.points) or 0
+        logAddPrereqDebug(string.format(
+            '%s | Source=TriuneDB | DBID=%d | Tab=%s | Rank=%d | RuleRange=%s | Requires=%s %d | Resolution=%s',
+            tostring(name), tonumber(structure.dbID) or 0, tostring(TAB_NAMES[tab] or tab),
+            tonumber(structure.requestedRank) or 0, tostring(structure.ruleRange or 'unknown'),
+            tostring(requiredName), requiredRank, tostring(structure.resolution or 'unknown')))
 
-    local currentRank, rankSource = getCharacterAARank(structure.requiredName, structure.requiredID)
-    if currentRank == nil then
-        visited[key] = nil
-        logAddPrereqDebug(string.format('%s | Requires=%s %d | Current=unknown | Decision=REJECT | Reason=owned rank unresolved',
-            tostring(name), tostring(structure.requiredName), tonumber(structure.requiredRank or 0)))
-        return false, string.format('Cannot add %s: current rank of prerequisite %s could not be resolved.',
-            tostring(name), tostring(structure.requiredName))
-    end
-
-    if currentRank >= structure.requiredRank then
-        visited[key] = nil
-        logAddPrereqDebug(string.format('%s | Requires=%s %d | Current=%d | Source=%s | Decision=ALLOW | Reason=already trained',
-            tostring(name), tostring(structure.requiredName), tonumber(structure.requiredRank or 0),
-            tonumber(currentRank or 0), tostring(rankSource or 'unknown')))
-        return true
-    end
-
-    local plannedIndex, plannedTarget, insufficientIndex =
-        findEarlierPlannedPrerequisite(structure.requiredName, structure.requiredRank, beforeIndex)
-    if not plannedIndex then
-        visited[key] = nil
-        if insufficientIndex then
-            logAddPrereqDebug(string.format('%s | Requires=%s %d | Current=%d | PlannedIndex=%d | PlannedTarget=%s | Decision=REJECT | Reason=planned target too low',
-                tostring(name), tostring(structure.requiredName), tonumber(structure.requiredRank or 0),
-                tonumber(currentRank or 0), tonumber(insufficientIndex), tostring(plannedTarget)))
-            return false, string.format('Cannot add %s: prerequisite %s requires rank %d, but its earlier queue entry only targets rank %s.',
-                tostring(name), tostring(structure.requiredName), tonumber(structure.requiredRank or 0),
-                tostring(plannedTarget or '?'))
+        local currentRank, rankSource = getCharacterAARank(requiredName, requiredID)
+        if currentRank == nil then
+            visited[key] = nil
+            return false, string.format('Cannot add %s: current rank of prerequisite %s could not be resolved.',
+                tostring(name), tostring(requiredName))
         end
-        logAddPrereqDebug(string.format('%s | Requires=%s %d | Current=%d | Decision=REJECT | Reason=missing earlier queue prerequisite',
-            tostring(name), tostring(structure.requiredName), tonumber(structure.requiredRank or 0),
-            tonumber(currentRank or 0)))
-        return false, string.format('Cannot add %s: requires %s rank %d. Train it first or place it earlier in the priority list.',
-            tostring(name), tostring(structure.requiredName), tonumber(structure.requiredRank or 0))
+        if currentRank < requiredRank then
+            local plannedIndex, plannedTarget, insufficientIndex =
+                findEarlierPlannedPrerequisite(requiredName, requiredRank, beforeIndex)
+            if not plannedIndex then
+                visited[key] = nil
+                if insufficientIndex then
+                    return false, string.format('Cannot add %s: prerequisite %s requires rank %d, but its earlier queue entry only targets rank %s.',
+                        tostring(name), tostring(requiredName), requiredRank, tostring(plannedTarget or '?'))
+                end
+                return false, string.format('Cannot add %s: requires %s rank %d. Train it first or place it earlier in the priority list.',
+                    tostring(name), tostring(requiredName), requiredRank)
+            end
+            local plannedEntry = state.plan[plannedIndex]
+            local ok, reason = validateAddPrerequisiteChain(requiredName, plannedIndex, visited,
+                depth + 1, plannedEntry and tonumber(plannedEntry.tab) or nil, requiredRank,
+                plannedEntry and plannedEntry.occurrence or 1)
+            if not ok then visited[key] = nil; return false, reason end
+            logAddPrereqDebug(string.format('%s | Requires=%s %d | PlannedIndex=%d | PlannedTarget=%d | Decision=ALLOW | Reason=earlier queue chain valid',
+                tostring(name), tostring(requiredName), requiredRank, tonumber(plannedIndex), tonumber(plannedTarget or 0)))
+        else
+            logAddPrereqDebug(string.format('%s | Requires=%s %d | Current=%d | Source=%s | Decision=ALLOW | Reason=already trained',
+                tostring(name), tostring(requiredName), requiredRank, tonumber(currentRank), tostring(rankSource or 'unknown')))
+        end
     end
-
-    local plannedEntry = state.plan[plannedIndex]
-    local prereqTab = plannedEntry and tonumber(plannedEntry.tab) or nil
-    logAddPrereqDebug(string.format('%s | Requires=%s %d | Current=%d | PlannedIndex=%d | PlannedTarget=%d | Decision=CHECK_CHAIN',
-        tostring(name), tostring(structure.requiredName), tonumber(structure.requiredRank or 0),
-        tonumber(currentRank or 0), tonumber(plannedIndex), tonumber(plannedTarget or 0)))
-
-    local ok, reason = validateAddPrerequisiteChain(
-        structure.requiredName, plannedIndex, visited, depth + 1, prereqTab, structure.requiredRank, plannedEntry and plannedEntry.occurrence or 1)
     visited[key] = nil
-    if not ok then return false, reason end
-
-    logAddPrereqDebug(string.format('%s | Requires=%s %d | PlannedIndex=%d | PlannedTarget=%d | Decision=ALLOW | Reason=earlier queue chain valid',
-        tostring(name), tostring(structure.requiredName), tonumber(structure.requiredRank or 0),
-        tonumber(plannedIndex), tonumber(plannedTarget or 0)))
     return true
 end
 
-local function performAddToPlan(aa)
+local function performAddToPlan(aa, request)
     if planContains(aa) then
         setStatus(aa.name .. ' is already in the priority list.', 'warn')
-        return
+        return 'failed'
+    end
+
+    if request and request.autoAddPrerequisites then
+        local transactionToken = request.transactionToken or 'unknown'
+        local transaction, status, reason, pendingEntry =
+            buildAutomaticPrerequisiteTransaction(aa, transactionToken)
+        if status == 'pending' then
+            local pendingKey = pendingEntry and entryIdentity(pendingEntry) or 'unknown'
+            if request.waitingIdentityKey ~= pendingKey then
+                request.waitingIdentityKey = pendingKey
+                logAutoPrerequisiteTransaction(transactionToken, string.format(
+                    'WAIT IDENTITY | AA=%s | Tab=%s | Occurrence=%s | QueueUnchanged=true',
+                    tostring(pendingEntry and pendingEntry.name),
+                    tostring(pendingEntry and TAB_NAMES[pendingEntry.tab] or pendingEntry and pendingEntry.tab),
+                    tostring(pendingEntry and pendingEntry.occurrence)))
+            end
+            setStatus('Identifying the exact AA row needed for ' .. tostring(pendingEntry and pendingEntry.name or aa.name) .. '...', 'info')
+            return 'pending', pendingEntry
+        end
+        if not transaction then
+            logAutoPrerequisiteTransaction(transactionToken, string.format(
+                'ABORT | Target=%s | Reason=%s | QueueUnchanged=true', tostring(aa.name), tostring(reason or status)))
+            setStatus(string.format('Cannot automatically add prerequisites for %s: %s. Queue unchanged.',
+                tostring(aa.name), tostring(reason or status or 'transaction failed')), 'warn')
+            return 'failed'
+        end
+
+        state.plan = transaction.plan
+        for _, action in ipairs(transaction.actions) do
+            logAutoPrerequisiteTransaction(transactionToken, 'APPLY ' .. action)
+        end
+        logAutoPrerequisiteTransaction(transactionToken, string.format(
+            'COMMIT | Target=%s | TargetToken=%s | Inserted=%d | FinalEntries=%d',
+            tostring(aa.name), tostring(transaction.targetToken),
+            tonumber(transaction.addedPrerequisites) or 0, #state.plan))
+        markPlanDirty()
+        local inserted = tonumber(transaction.addedPrerequisites) or 0
+        setStatus(inserted > 0
+            and string.format('Added %s with %d missing prerequisite%s.', aa.name, inserted, inserted == 1 and '' or 's')
+            or ('Added ' .. aa.name .. '; existing prerequisites were reused or reordered.'), 'good')
+        return 'added'
     end
 
     -- Add-time prerequisite validation never rewrites the user's queue. It only
@@ -1787,13 +2345,14 @@ local function performAddToPlan(aa)
     local valid, prerequisiteError = validateAddPrerequisiteChain(aa.name, #state.plan + 1, {}, 0, aa.tab, aa.maxRank, aa.occurrence)
     if not valid then
         setStatus(prerequisiteError or ('Cannot add ' .. aa.name .. ': prerequisite validation failed.'), 'warn')
-        return
+        return 'failed'
     end
 
     local target = aa.maxRank > 0 and tostring(aa.maxRank) or 'M'
     state.plan[#state.plan + 1] = { name = aa.name, rank = target, tab = aa.tab, occurrence = math.max(1, tonumber(aa.occurrence) or 1) }
     logAddPrereqDebug(string.format('%s | Decision=ADDED | QueueIndex=%d | Target=%s', tostring(aa.name), #state.plan, tostring(target)))
     markPlanDirty()
+    return 'added'
 end
 
 local function queueAddToPlan(aa)
@@ -1814,12 +2373,23 @@ local function queueAddToPlan(aa)
 
     -- Keep the ImGui callback non-blocking. The top-level loop performs
     -- prerequisite validation and the actual add.
-    state.pendingAddValidation = {
+    local request = {
         name = aa.name,
         maxRank = tonumber(aa.maxRank or 0) or 0,
         tab = tonumber(aa.tab or 0) or 0,
         occurrence = math.max(1, tonumber(aa.occurrence) or 1),
+        autoAddPrerequisites = state.autoAddPrerequisites == true,
     }
+    if request.autoAddPrerequisites then
+        state.nextPrerequisiteTransactionID = (tonumber(state.nextPrerequisiteTransactionID) or 0) + 1
+        request.transactionToken = string.format('AP-%d-%d',
+            tonumber(state.catalogGeneration) or 0, state.nextPrerequisiteTransactionID)
+        logAutoPrerequisiteTransaction(request.transactionToken, string.format(
+            'BEGIN | Target=%s | Tab=%s | Occurrence=%d | ExistingEntries=%d',
+            tostring(request.name), tostring(TAB_NAMES[request.tab] or request.tab),
+            request.occurrence, #state.plan))
+    end
+    state.pendingAddValidation = request
     setStatus('Validating prerequisites for ' .. aa.name .. '...', 'info')
 end
 
@@ -1952,6 +2522,11 @@ local function writePrioritySnapshot(reason, force)
         '[PTAAPlanner] UNRESOLVED DEBUG | Enabled=%s | ActiveSkips=%d | PlanGeneration=%d',
         tostring(state.skipUnresolvedAAs == true), unresolvedSkipCount,
         tonumber(state.planGeneration or 0)))
+    appendSupportLog(string.format(
+        '[PTAAPlanner] AUTO PREREQ DEBUG | Enabled=%s | PendingToken=%s | PendingTarget=%s',
+        tostring(state.autoAddPrerequisites == true),
+        state.pendingAddValidation and tostring(state.pendingAddValidation.transactionToken or 'off-path') or 'none',
+        state.pendingAddValidation and tostring(state.pendingAddValidation.name or 'none') or 'none'))
 
     if force == true then
         local scanStats = state.scanStats or {}
@@ -3083,14 +3658,11 @@ local function descriptionDBCandidates(entry)
         return nil, 'PTAAPrereqData.lua does not contain PEQ descriptions. Install the updated data file.'
     end
     if not prereqDB then return nil, 'PTAAPrereqData.lua is unavailable.' end
-    local tabKey = prereqDBTabKey(entry.tab)
-    local tabData = tabKey and prereqDB.tabs and prereqDB.tabs[tabKey]
-    local nameKey = tostring(entry.name or ''):lower():gsub('^%s+', ''):gsub('%s+$', ''):gsub('%s+', ' ')
-    local candidates = tabData and tabData.byName and tabData.byName[nameKey]
-    if type(candidates) ~= 'table' or #candidates == 0 then
-        return nil, 'No matching AA in the Triune database.'
-    end
-    return candidates
+    local raw, err = prerequisiteDBRawCandidates(entry.name, entry.tab)
+    if not raw then return nil, err or 'No matching AA in the Triune database.' end
+    local candidates = classFilteredPrerequisiteCandidates(entry.name, entry.tab, raw)
+    candidates = maxRankFilteredPrerequisiteCandidates(entry, candidates)
+    return candidates, nil, raw
 end
 
 local function putAADescriptionInCache(entry, abilityID, candidates)
@@ -3134,16 +3706,17 @@ local function requestAADescription(entry)
     local key = entryIdentity(entry)
     if state.descriptionCache[key] or state.pendingDescription then return end
     if not state.catalogByKey[key] then return failAADescription(entry, 'AA is absent from the current catalog.') end
-    local candidates, errorText = descriptionDBCandidates(entry)
+    local candidates, errorText, rawCandidates = descriptionDBCandidates(entry)
     if not candidates then return failAADescription(entry, errorText) end
+    rawCandidates = rawCandidates or candidates
     if #candidates == 1 and catalogOccurrenceTotal(entry.name, entry.tab) <= 1 then
-        local ok, err = putAADescriptionInCache(entry, candidates[1].id, candidates)
+        local ok, err = putAADescriptionInCache(entry, candidates[1].id, rawCandidates)
         if not ok then failAADescription(entry, err) end
         return
     end
     local mapped = state.descriptionIdentity[key]
     if mapped then
-        local ok, err = putAADescriptionInCache(entry, mapped, candidates)
+        local ok, err = putAADescriptionInCache(entry, mapped, rawCandidates)
         if not ok then failAADescription(entry, err) end
         return
     end
@@ -3154,7 +3727,52 @@ local function requestAADescription(entry)
         openedByUs = false,
     }
     appendSupportLog(string.format('[PTAAPlanner] DESCRIPTION ID REQUEST | AA=%s | Tab=%s | Occurrence=%s | Candidates=%d | Action=SELECT EXACT ROW',
-        tostring(entry.name), tostring(entry.tab), tostring(entry.occurrence), #candidates))
+        tostring(entry.name), tostring(entry.tab), tostring(entry.occurrence), #rawCandidates))
+end
+
+local function requestExactAAIdentity(entry, purpose)
+    local mapped, status, reason, pendingEntry = transactionDBIDForCatalogEntry(entry)
+    if status == 'resolved' then return mapped, 'resolved' end
+    if status == 'error' then return nil, 'error', reason end
+
+    entry = pendingEntry or entry
+    local key = entryIdentity(entry)
+    if state.pendingDescription then
+        if state.pendingDescription.key == key then return nil, 'pending' end
+        return nil, 'busy'
+    end
+    if not state.catalogByKey[key] then return nil, 'error', 'AA is absent from the current catalog.' end
+    local candidates, candidateError = prerequisiteDBCandidatesForEntry(entry)
+    if not candidates then return nil, 'error', candidateError end
+
+    state.pendingDescription = {
+        name = entry.name, tab = entry.tab, occurrence = entry.occurrence,
+        key = key, generation = state.catalogGeneration,
+        step = 'open', startedAt = monotonicSeconds(), nextStepAt = 0,
+        openedByUs = false, identityOnly = true, purpose = purpose,
+    }
+    appendSupportLog(string.format(
+        '[PTAAPlanner] EXACT ID REQUEST | Purpose=%s | AA=%s | Tab=%s | Occurrence=%s | Candidates=%d | Action=SELECT EXACT ROW',
+        tostring(purpose or 'transaction'), tostring(entry.name), tostring(entry.tab),
+        tostring(entry.occurrence), #candidates))
+    return nil, 'pending'
+end
+
+-- The exact selected row may expose passive AAs with /alt toggle and
+-- activated AAs with /alt activate. Ignore prose and other command forms.
+local function selectedRowAAID(description)
+    local selectedID, selectedMethod
+    for method, rawID in tostring(description or ''):gmatch('%[/alt%s+(%a+)%s+(%d+)%]') do
+        if method == 'toggle' or method == 'activate' then
+            local id = tonumber(rawID)
+            if selectedID and selectedID ~= id then
+                return nil, nil, 'Selected-row description exposed conflicting AA IDs.'
+            end
+            selectedID, selectedMethod = id, method
+        end
+    end
+    if not selectedID then return nil, nil, 'Exact AA ID was not exposed by the selected row.' end
+    return selectedID, selectedMethod
 end
 
 local function processAADescription()
@@ -3167,10 +3785,25 @@ local function processAADescription()
         state.pendingDescription = nil
         local entry = { name = task.name, tab = task.tab, occurrence = task.occurrence }
         if id then
-            local candidates = descriptionDBCandidates(entry)
-            local ok, err = candidates and putAADescriptionInCache(entry, id, candidates)
-            if ok then state.descriptionIdentity[task.key] = id
-            else failAADescription(entry, err or 'AA ID could not be matched to Triune data.') end
+            local candidates, _, rawCandidates = descriptionDBCandidates(entry)
+            rawCandidates = rawCandidates or candidates
+            local valid = false
+            for _, candidate in ipairs(rawCandidates or {}) do
+                if tonumber(candidate.id) == tonumber(id) then valid = true; break end
+            end
+            if valid then
+                state.descriptionIdentity[task.key] = id
+                appendSupportLog(string.format(
+                    '[PTAAPlanner] EXACT ID READY | Purpose=%s | AA=%s | Tab=%s | Occurrence=%s | DBID=%d',
+                    tostring(task.purpose or 'description'), tostring(task.name), tostring(task.tab),
+                    tostring(task.occurrence), tonumber(id) or 0))
+                if not task.identityOnly then
+                    local ok, err = putAADescriptionInCache(entry, id, rawCandidates)
+                    if not ok then failAADescription(entry, err or 'AA description could not be loaded from Triune data.') end
+                end
+            else
+                failAADescription(entry, 'Selected-row AA ID could not be matched to Triune data.')
+            end
         else failAADescription(entry, reason) end
         if task.openedByUs and not state.pendingPurchase then closeAAWindow() end
     end
@@ -3222,8 +3855,12 @@ local function processAADescription()
         local descControl = window and findChildRecursive(window, 'AAW_Description')
         local raw
         pcall(function() raw = descControl and descControl.Text() end)
-        local id = tonumber(tostring(raw or ''):match('%[/alt toggle%s+(%d+)%]'))
-        if not id then finish(nil, 'Exact AA ID was not exposed by the selected row.'); return end
+        local id, method, idError = selectedRowAAID(raw)
+        if not id then finish(nil, idError); return end
+        appendSupportLog(string.format(
+            '[PTAAPlanner] EXACT ID PARSED | Purpose=%s | AA=%s | Tab=%s | Occurrence=%s | Method=%s | DBID=%d',
+            tostring(task.purpose or 'description'), tostring(task.name), tostring(task.tab),
+            tostring(task.occurrence), method, id))
         finish(id)
     end
 end
@@ -3371,6 +4008,16 @@ local function drawPriorityList()
     if ImGui.IsItemHovered() then
         ImGui.SetTooltip('%s',
             'After Refresh Catalog and one failed retry, skip an unresolved AA before Train and check the next entry. Identity and uncertain purchase outcomes still stop. Refresh Catalog or edit the queue to retry skipped AAs.')
+    end
+    local autoPrerequisites = ImGui.Checkbox('Automatically add missing prerequisites', state.autoAddPrerequisites)
+    if autoPrerequisites ~= state.autoAddPrerequisites then
+        state.autoAddPrerequisites = autoPrerequisites
+        markDirty()
+        logAutoPrerequisiteTransaction('SETTING', string.format('Enabled=%s', tostring(state.autoAddPrerequisites)))
+    end
+    if ImGui.IsItemHovered() then
+        ImGui.SetTooltip('%s',
+            'Opt-in. When adding an AA, transactionally insert, raise, or move its required prerequisite chain. Ambiguous or malformed data leaves the queue unchanged.')
     end
 
     local nextCost, nextName, nextRank, nextTarget, _, nextQueueState = getTopPriorityCost()
@@ -3740,6 +4387,39 @@ local function drawMainWindow()
     drawTransferWindow()
 end
 
+local function processPendingAddValidation()
+    if not state.pendingAddValidation then return false end
+
+    local request = state.pendingAddValidation
+    state.pendingAddValidation = nil
+
+    local aa = getCatalogAA(request.name, request.tab, request.occurrence)
+    if not aa then
+        aa = {
+            name = request.name,
+            maxRank = request.maxRank,
+            tab = request.tab,
+            occurrence = request.occurrence,
+        }
+    end
+
+    local outcome, pendingEntry = performAddToPlan(aa, request)
+    if outcome == 'pending' then
+        local _, identityStatus, identityError = requestExactAAIdentity(
+            pendingEntry, 'auto-prerequisite transaction ' .. tostring(request.transactionToken or 'unknown'))
+        if identityStatus == 'resolved' or identityStatus == 'pending' or identityStatus == 'busy' then
+            state.pendingAddValidation = request
+        else
+            logAutoPrerequisiteTransaction(request.transactionToken, string.format(
+                'ABORT | Target=%s | Reason=exact identity failed: %s | QueueUnchanged=true',
+                tostring(request.name), tostring(identityError or identityStatus)))
+            setStatus(string.format('Cannot automatically add prerequisites for %s: %s. Queue unchanged.',
+                tostring(request.name), tostring(identityError or 'exact AA identity could not be resolved')), 'warn')
+        end
+    end
+    return true
+end
+
 loadSavedData()
 recalculatePlannerStats()
 
@@ -3766,9 +4446,10 @@ mq.bind('/aaplanner', function(...)
             if counts[aa.tab] then counts[aa.tab] = counts[aa.tab] + 1 end
         end
         print(string.format('\at[AA Planner Debug]\ax Version=%s VerboseDebug=%s', VERSION, tostring(VERBOSE_DEBUG)))
-        print(string.format('\at[AA Planner Debug]\ax PrereqDB Loaded=%s Schema=%s Error=%s',
+        print(string.format('\at[AA Planner Debug]\ax PrereqDB Loaded=%s Schema=%s RangeCoverage=%s Error=%s',
             tostring(prereqDB ~= nil),
             prereqDB and tostring(prereqDB.schemaVersion) or 'none',
+            prereqDB and tostring(prereqDB.prerequisiteRangeCoverage) or 'none',
             tostring(prereqDBLoadError or 'none')))
         print(string.format('\at[AA Planner Debug]\ax TriuneDB Descriptions=%s Error=%s',
             tostring(descriptionDB ~= nil and type(descriptionDB.descriptionStrings) == 'table'
@@ -3813,6 +4494,10 @@ mq.bind('/aaplanner', function(...)
 		for _ in pairs(state.unresolvedSkips or {}) do unresolvedSkipCount = unresolvedSkipCount + 1 end
 		print(string.format('\at[AA Planner Debug]\ax SkipUnresolved=%s ActiveUnresolvedSkips=%d',
 			tostring(state.skipUnresolvedAAs), unresolvedSkipCount))
+		print(string.format('\at[AA Planner Debug]\ax AutoAddPrerequisites=%s PendingAddToken=%s PendingAddTarget=%s',
+			tostring(state.autoAddPrerequisites),
+            state.pendingAddValidation and tostring(state.pendingAddValidation.transactionToken or 'off-path') or 'none',
+            state.pendingAddValidation and tostring(state.pendingAddValidation.name or 'none') or 'none'))
 		print(string.format('\at[AA Planner Debug]\ax AAPoints=%d QueueCost=%d QueueCostComplete=%s AutoManage=%s Pending=%s ManualQueued=%s',
 			tonumber(state.aaPoints or 0), tonumber(state.queueCost or 0), tostring(state.queueCostComplete),
 			tostring(state.autoManageActive),
@@ -3873,27 +4558,6 @@ local function processPendingSharedListMutation()
 
     return false
 end
-
-local function processPendingAddValidation()
-    if not state.pendingAddValidation then return false end
-
-    local request = state.pendingAddValidation
-    state.pendingAddValidation = nil
-
-    local aa = getCatalogAA(request.name, request.tab, request.occurrence)
-    if not aa then
-        aa = {
-            name = request.name,
-            maxRank = request.maxRank,
-            tab = request.tab,
-            occurrence = request.occurrence,
-        }
-    end
-
-    performAddToPlan(aa)
-    return true
-end
-
 
 while open do
     clearExpiredStatus()

@@ -4,7 +4,7 @@ PTAAPlanner is a Project Triune Alternate Advancement planning and automatic pur
 
 It provides a graphical interface for building prioritized AA purchase lists and includes a native Lua AA spender. No MQ2AASpend plugin is required.
 
-As of v0.2.3, PTAAPlanner uses prerequisite data generated directly from the Project Triune database for prerequisite validation and optional prerequisite-aware queue skipping.
+PTAAPlanner uses prerequisite data and AA descriptions generated from the Project Triune database. It follows the progression plan you choose; automatic prerequisite additions are optional.
 
 ## Features
 
@@ -26,6 +26,9 @@ PTAAPlanner includes:
 * Effective next purchase, next rank, and cost display
 * Database-backed prerequisite validation when adding AAs
 * Optional prerequisite-aware queue skipping
+* Optional skipping of unresolved AAs after a catalog refresh and failed retry
+* Optional automatic insertion, raising, and reordering of missing prerequisite chains
+* Expandable AA descriptions from the bundled Project Triune data file
 * Automatic restoration of original priority when prerequisites are satisfied
 * Distinct handling for duplicate AA names, including same-name entries within the same tab
 * Compact and full UI modes
@@ -38,13 +41,13 @@ PTAAPlanner includes:
 * Project Triune
 * MacroQuest compatible with Project Triune
 * PTAAPlanner
-* `PTAAPrereqData.lua` from the same release
+* `PTAAPrereqData.lua` from the **same release**
 
 PTAAPlanner v0.2 and later do **not** require MQ2AASpend or PTMQ2AASpend.
 
 ## Installation
 
-Download both release files:
+Download the release ZIP, which contains both files:
 
 ```text
 aaplanner.lua
@@ -73,11 +76,13 @@ Start PTAAPlanner:
 /lua run aaplanner
 ```
 
-PTAAPlanner builds its AA catalog from the currently logged-in character's in-game Alternate Advancement window.
+PTAAPlanner builds its AA catalog from the currently logged-in character's in-game Alternate Advancement window. The catalog determines which AAs are visible; the bundled database provides prerequisite structure and description text.
 
 Refresh the AA catalog if necessary.
 
 Add AAs to the **Purchase Priority** list and arrange them in the order you want them purchased.
+
+Use the `>` caret beside an AA in the catalog or queue to show its in-game description. Text comes from `PTAAPrereqData.lua` and is loaded on demand. For duplicate AAs, the planner may briefly select the exact AA row to identify the correct database entry; it waits until any active purchase finishes before doing so.
 
 For each AA, you can set:
 
@@ -102,7 +107,9 @@ PTAAPlanner always works from the highest incomplete priority downward.
 
 When **Skip unmet prerequisites** is enabled, an AA may be temporarily bypassed only when PTAAPlanner can positively confirm that one of its explicit AA prerequisites is unmet. The skipped AA remains in its original queue position and automatically regains priority once the prerequisite is satisfied.
 
-Unknown or unresolved prerequisite state is never treated as skippable.
+Unknown or unresolved prerequisite state is never treated as a confirmed unmet prerequisite.
+
+The separate **Skip unresolved AAs after retry** option handles recoverable pre-purchase errors. After PTAAPlanner refreshes the catalog and the retry still fails, it can temporarily bypass that exact queued AA and try the next one. It never skips uncertain purchase outcomes or unsafe identity and confirmation errors. A catalog refresh or queue edit allows skipped AAs to be retried.
 
 An entry is automatically removed when:
 
@@ -158,7 +165,7 @@ Enable Auto Spend
 When enough AA points are available, PTAAPlanner:
 
 1. Evaluates the priority list and determines the effective next purchase
-2. Skips only AAs with positively confirmed unmet AA prerequisites when prerequisite skipping is enabled
+2. Applies the enabled prerequisite and unresolved-AA skipping options
 3. Verifies the selected candidate and its next-rank cost
 4. Opens the in-game Alternate Advancement window if necessary
 5. Selects the correct AA category
@@ -169,7 +176,7 @@ When enough AA points are available, PTAAPlanner:
 10. Verifies the purchase by checking the AA rank and AA point total
 11. Removes completed priorities and continues evaluating the queue
 
-If PTAAPlanner cannot safely verify what it is about to purchase, it stops Auto Spend instead of attempting an uncertain purchase.
+If PTAAPlanner encounters a recoverable catalog or state error, it refreshes the catalog and retries once. Unsafe identity or confirmation errors stop Auto Spend immediately. An uncertain purchase outcome is never treated as permission to spend again or move to another AA.
 
 ## Fast AA Purchase
 
@@ -258,9 +265,9 @@ Use it to cancel the pending request.
 
 ## AA Requirements and Prerequisites
 
-PTAAPlanner v0.2.3 uses prerequisite relationships generated directly from the Project Triune database.
+PTAAPlanner uses prerequisite relationships generated directly from the Project Triune database.
 
-The in-game AA window remains authoritative for which AAs the current character can see, while the generated prerequisite data is used only for structural AA prerequisite relationships.
+The in-game AA window remains authoritative for which AAs the current character can see. The generated data supplies prerequisite structure and AA description text; the live character state supplies trained ranks.
 
 PTAAPlanner also tracks duplicate AA names by tab and occurrence, so same-name entries in the same AA tab remain distinct in the catalog, queue, persistence, and purchase-selection paths.
 
@@ -268,9 +275,9 @@ PTAAPlanner also tracks duplicate AA names by tab and occurrence, so same-name e
 
 When you add an AA to the priority list, PTAAPlanner validates its explicit AA prerequisite chain.
 
-If an unmet prerequisite is not already trained or scheduled earlier in the queue at a sufficient target rank, the AA is not added and PTAAPlanner tells you what prerequisite is missing.
+By default, if an unmet prerequisite is not already trained or scheduled earlier in the queue at a sufficient target rank, the AA is not added and PTAAPlanner tells you what prerequisite is missing.
 
-PTAAPlanner does not automatically add, reorder, or rewrite prerequisites in v0.2.3.
+With **Automatically add missing prerequisites** off (the default), PTAAPlanner does not add or reorder prerequisites when you add an AA.
 
 Unknown or unresolved prerequisite data fails closed during add-time validation rather than allowing an uncertain plan entry.
 
@@ -297,6 +304,36 @@ When enabled:
 * Once a prerequisite is satisfied, the skipped AA automatically regains its original priority
 
 If prerequisite skipping is disabled, PTAAPlanner follows the list strictly and waits on the highest incomplete priority.
+
+### Optional Skip After an Unresolved Error
+
+Enable **Skip unresolved AAs after retry** to keep spending on later priorities when a recoverable error for the current AA persists after Refresh Catalog and one retry.
+
+* The failed AA stays in the queue and is marked as skipped for its current rank.
+* The next eligible queued AA is considered; PTAAPlanner does not choose a progression path or buy an AA outside your queue.
+* Identity mismatches, confirmation errors, and uncertain outcomes after a Train click still stop Auto Spend.
+* Refresh Catalog or edit the queue to retry skipped AAs.
+
+This setting is independent of **Skip AAs with unmet prerequisites** and is off by default.
+
+### Optional Automatic Prerequisite Adding
+
+Enable **Automatically add missing prerequisites** before adding an AA to let PTAAPlanner make its prerequisite chain purchasable in queue order. This option is off by default.
+
+When needed, PTAAPlanner can:
+
+* Insert missing prerequisite AAs ahead of the AA you selected
+* Raise a prerequisite target that is too low, while preserving a higher target or `M`
+* Move an existing prerequisite earlier, reuse shared prerequisites, and resolve recursive chains
+* Preserve the relative order of unrelated queued AAs
+
+The complete queue change is planned and applied as one transaction. If a prerequisite reference is missing or malformed, a cycle is detected, or an exact duplicate AA cannot be identified safely, the queue remains unchanged and PTAAPlanner reports why. It never expands an ambiguous prerequisite into multiple AAs.
+
+### AA Descriptions
+
+Click the `>` caret beside an AA in the catalog or Purchase Priority list to expand its description. The wording comes from `PTAAPrereqData.lua`, not a bulk scan of the AA window. Descriptions are fetched on demand and cached until Refresh Catalog.
+
+When two database AAs share a name and tab, PTAAPlanner can select the exact visible row and read its embedded AA ID (`/alt toggle` or `/alt activate`) to choose the matching database description. This lookup waits while a purchase is active and does not click Train.
 
 ## Compact Mode
 
@@ -382,6 +419,7 @@ Saved data includes:
 * Named saved lists
 * Compact Mode preference
 * Prerequisite-skipping preference
+* Skip-unresolved and automatic-prerequisite preferences
 * Auto Spend safety-check settings
 
 This helps protect the current configuration if EverQuest or MacroQuest closes unexpectedly.
@@ -409,6 +447,8 @@ Debug information includes:
 * Pending purchase state
 * Queued manual purchase state
 * Prerequisite-evaluation state
+* Unresolved-AA skip state and recovery attempts
+* Automatic prerequisite transaction decisions and failures
 * Effective queue candidate
 * Auto Spend safety-check settings
 
@@ -504,7 +544,11 @@ Your saved lists and configuration are stored separately and are not contained i
 
 ## Upgrading from an Earlier Version
 
-PTAAPlanner v0.2 changes how automatic AA purchasing works.
+PTAAPlanner v1.0.0 requires its matching generated Project Triune data file. **Replace both files** when upgrading; an older data file may lack the prerequisite coverage or descriptions required by this version. Your saved lists and configuration remain in the MacroQuest config directory.
+
+New options are off by default: **Skip unresolved AAs after retry** and **Automatically add missing prerequisites**. With automatic prerequisite adding off, add-time validation retains its previous behavior. Expandable descriptions and duplicate AA identity handling are available in the normal planner UI.
+
+Earlier v0.2 releases changed how automatic AA purchasing works.
 
 Previous versions used a Project Triune-compatible MQ2AASpend plugin to perform purchases.
 
@@ -517,7 +561,6 @@ Beginning with v0.2:
 * Prerequisite structure is loaded from `PTAAPrereqData.lua`, generated from the Project Triune database
 * Add-time validation rejects AAs whose unmet prerequisite chain is not already satisfied or queued earlier
 * Optional prerequisite-aware skipping can temporarily bypass only AAs with confirmed unmet AA prerequisites
-* Queue order itself is never rewritten
 * Duplicate same-name AAs are preserved as distinct occurrences rather than collapsed by name
 * Purchase selection and confirmation are verified by PTAAPlanner itself
 
@@ -562,6 +605,10 @@ https://github.com/RedGuides/MQ2AASpend
 Project Triune MQ2AASpend compatibility modifications:
 
 https://github.com/thezerodivide/ProjectTriuneMQ2AASpend
+
+## License
+
+PTAAPlanner is available under the [PTAAPlanner Noncommercial License](LICENSE.md). See the license for attribution and redistribution terms.
 
 ## Disclaimer
 
